@@ -1,8 +1,8 @@
 import AppKit
 
-/// Touch Bar 时钟与日期小部件：
-/// - 统一键帽主题风格，等宽数字防抖动
-/// - 短按切换显示模式（默认设置 / 精确到秒 / 完整日期）
+/// Touch Bar 时钟与日期小部件（无框全高大字版）：
+/// - 去掉多余键帽边框与留白，直接铺满 30pt Touch Bar 全高，显示面积最大化
+/// - 短按切换显示模式（常规 / 精确到秒 / 完整日期）
 /// - 长按打开系统「日历」应用
 final class ClockWidget: NSObject, TouchBarWidget {
     private enum DisplayMode: Int, CaseIterable {
@@ -13,7 +13,7 @@ final class ClockWidget: NSObject, TouchBarWidget {
 
     private let itemID = NSTouchBarItem.Identifier("com.yanghuanrong.dockbar.widget.clock")
     private let viewport = FixedWidthTouchBarView()
-    private let keycap = ClockKeycapView()
+    private let canvas = ClockCanvasView()
     private var timer: Timer?
     private var displayMode: DisplayMode = .standard
     private var lastRenderedKey = ""
@@ -62,9 +62,12 @@ final class ClockWidget: NSObject, TouchBarWidget {
         viewport.fixedHeight = Metrics.barHeight
         viewport.frame = NSRect(x: 0, y: 0, width: width, height: Metrics.barHeight)
         viewport.invalidateIntrinsicContentSize()
-        Settings.touchBarTheme.applyKeycapStyle(to: viewport)
-        keycap.frame = viewport.bounds
-        keycap.theme = Settings.touchBarTheme
+        // 无框铺满 OLED Touch Bar，不画多余底块
+        viewport.wantsLayer = true
+        viewport.layer?.backgroundColor = NSColor.clear.cgColor
+        viewport.layer?.borderWidth = 0
+        canvas.frame = viewport.bounds
+        canvas.theme = Settings.touchBarTheme
         refreshText(force: true)
     }
 
@@ -76,15 +79,15 @@ final class ClockWidget: NSObject, TouchBarWidget {
     private func configureViews() {
         viewport.onLayout = { [weak self] in
             guard let self else { return }
-            self.keycap.frame = self.viewport.bounds
+            self.canvas.frame = self.viewport.bounds
         }
-        keycap.onTap = { [weak self] in
+        canvas.onTap = { [weak self] in
             self?.cycleDisplayMode()
         }
-        keycap.onLongPress = { [weak self] in
+        canvas.onLongPress = { [weak self] in
             self?.openCalendar()
         }
-        viewport.addSubview(keycap)
+        viewport.addSubview(canvas)
         applyLayout()
     }
 
@@ -120,9 +123,9 @@ final class ClockWidget: NSObject, TouchBarWidget {
         let key = "\(primary)|\(secondary)|\(Settings.touchBarTheme.rawValue)"
         guard force || key != lastRenderedKey else { return }
         lastRenderedKey = key
-        keycap.primaryText = primary
-        keycap.secondaryText = secondary
-        keycap.needsDisplay = true
+        canvas.primaryText = primary
+        canvas.secondaryText = secondary
+        canvas.needsDisplay = true
     }
 
     private func formattedStrings(for date: Date) -> (String, String) {
@@ -135,7 +138,7 @@ final class ClockWidget: NSObject, TouchBarWidget {
         if use24 {
             timeFormatter.dateFormat = showSec ? "HH:mm:ss" : "HH:mm"
         } else {
-            timeFormatter.dateFormat = showSec ? "h:mm:ss a" : "h:mm a"
+            timeFormatter.dateFormat = showSec ? "h:mm:ss" : "h:mm a"
         }
         let timeStr = timeFormatter.string(from: date)
 
@@ -146,7 +149,7 @@ final class ClockWidget: NSObject, TouchBarWidget {
         let dateFormatter = DateFormatter()
         dateFormatter.locale = Locale(identifier: "zh_CN")
         if displayMode == .fullDate {
-            dateFormatter.dateFormat = "yyyy/MM/dd EEE"
+            dateFormatter.dateFormat = "yy/M/d EEE"
             return (dateFormatter.string(from: date), timeStr)
         } else {
             dateFormatter.dateFormat = "M/d EEE"
@@ -155,9 +158,9 @@ final class ClockWidget: NSObject, TouchBarWidget {
     }
 }
 
-// MARK: - 时钟绘制与触摸视图
+// MARK: - 无框全高时钟绘制视图
 
-private final class ClockKeycapView: NSView {
+private final class ClockCanvasView: NSView {
     var primaryText = ""
     var secondaryText = ""
     var theme: TouchBarTheme = .graphite
@@ -184,39 +187,64 @@ private final class ClockKeycapView: NSView {
         super.draw(dirtyRect)
         if isPressed {
             theme.highlightBackground.setFill()
-            NSBezierPath(roundedRect: bounds, xRadius: theme.keycapCornerRadius, yRadius: theme.keycapCornerRadius).fill()
+            NSBezierPath(roundedRect: bounds, xRadius: 5, yRadius: 5).fill()
         }
 
         let hasSecondary = !secondaryText.isEmpty
-        let primaryFontSize: CGFloat = hasSecondary ? 11.5 : 13.5
+        // 按宽度自适应最大字号，确保在窄轨下也不被截断同时尽量填满 30pt 全高
+        let basePrimarySize: CGFloat = hasSecondary ? 15.5 : 19.0
+        let primarySize = fittedFontSize(text: primaryText, startSize: basePrimarySize, minSize: 11.5, maxWidth: bounds.width - 2, weight: .bold, monospaced: true)
         let primaryAttrs: [NSAttributedString.Key: Any] = [
-            .font: NSFont.monospacedDigitSystemFont(ofSize: primaryFontSize, weight: .semibold),
-            .foregroundColor: NSColor.white.withAlphaComponent(0.96)
+            .font: NSFont.monospacedDigitSystemFont(ofSize: primarySize, weight: .bold),
+            .foregroundColor: NSColor.white
         ]
-
         let pSize = (primaryText as NSString).size(withAttributes: primaryAttrs)
+
         if hasSecondary {
+            let secSize = fittedFontSize(text: secondaryText, startSize: 10.5, minSize: 8.5, maxWidth: bounds.width - 2, weight: .semibold, monospaced: false)
             let secondaryAttrs: [NSAttributedString.Key: Any] = [
-                .font: NSFont.systemFont(ofSize: 8.0, weight: .medium),
-                .foregroundColor: theme.accentColor.withAlphaComponent(0.90)
+                .font: NSFont.systemFont(ofSize: secSize, weight: .semibold),
+                .foregroundColor: theme.accentColor
             ]
             let sSize = (secondaryText as NSString).size(withAttributes: secondaryAttrs)
-            let totalH = pSize.height + sSize.height - 1.5
-            let baseY = (bounds.height - totalH) / 2
+            // 紧密排布吃满 30pt 全高（上方大号时间，下方清晰日期星期）
+            let lineGap: CGFloat = -2.0
+            let totalH = pSize.height + sSize.height + lineGap
+            let baseY = max(0, (bounds.height - totalH) / 2)
             (secondaryText as NSString).draw(
-                at: NSPoint(x: max(4, (bounds.width - sSize.width) / 2), y: baseY),
+                at: NSPoint(x: max(1, (bounds.width - sSize.width) / 2), y: baseY),
                 withAttributes: secondaryAttrs
             )
             (primaryText as NSString).draw(
-                at: NSPoint(x: max(4, (bounds.width - pSize.width) / 2), y: baseY + sSize.height - 1.5),
+                at: NSPoint(x: max(1, (bounds.width - pSize.width) / 2), y: baseY + sSize.height + lineGap),
                 withAttributes: primaryAttrs
             )
         } else {
             (primaryText as NSString).draw(
-                at: NSPoint(x: max(4, (bounds.width - pSize.width) / 2), y: (bounds.height - pSize.height) / 2),
+                at: NSPoint(x: max(1, (bounds.width - pSize.width) / 2), y: (bounds.height - pSize.height) / 2),
                 withAttributes: primaryAttrs
             )
         }
+    }
+
+    private func fittedFontSize(
+        text: String,
+        startSize: CGFloat,
+        minSize: CGFloat,
+        maxWidth: CGFloat,
+        weight: NSFont.Weight,
+        monospaced: Bool
+    ) -> CGFloat {
+        var size = startSize
+        while size > minSize {
+            let font = monospaced
+                ? NSFont.monospacedDigitSystemFont(ofSize: size, weight: weight)
+                : NSFont.systemFont(ofSize: size, weight: weight)
+            let w = (text as NSString).size(withAttributes: [.font: font]).width
+            if w <= maxWidth { return size }
+            size -= 0.5
+        }
+        return minSize
     }
 
     // MARK: - Touch / Mouse

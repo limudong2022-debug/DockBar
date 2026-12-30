@@ -26,8 +26,8 @@ final class NowPlayingWidget: NSObject, TouchBarWidget {
 
     private enum Metrics {
         static let barHeight: CGFloat = 30
-        static let coverSize: CGFloat = 21
-        static let trackBtnWidth: CGFloat = 18
+        static let coverSize: CGFloat = 20
+        static let trackBtnWidth: CGFloat = 17
         static let trackBtnHeight: CGFloat = 22
     }
 
@@ -83,11 +83,11 @@ final class NowPlayingWidget: NSObject, TouchBarWidget {
 
         viewport.addSubview(lightWall)
 
-        coverView.frame = NSRect(x: 5, y: (Metrics.barHeight - Metrics.coverSize) / 2, width: Metrics.coverSize, height: Metrics.coverSize)
+        coverView.frame = NSRect(x: 3, y: (Metrics.barHeight - Metrics.coverSize) / 2, width: Metrics.coverSize, height: Metrics.coverSize)
         viewport.addSubview(coverView)
 
-        titleLabel.frame = NSRect(x: 31, y: 8, width: 60, height: 14)
-        titleLabel.font = NSFont.systemFont(ofSize: 9.5, weight: .medium)
+        titleLabel.frame = NSRect(x: 27, y: 7, width: 60, height: 16)
+        titleLabel.font = NSFont.systemFont(ofSize: 10.5, weight: .medium)
         titleLabel.textColor = .white
         viewport.addSubview(titleLabel)
 
@@ -119,29 +119,29 @@ final class NowPlayingWidget: NSObject, TouchBarWidget {
         Settings.touchBarTheme.applyKeycapStyle(to: viewport, isMusic: true)
 
         let coverSize = Metrics.coverSize
-        coverView.frame = NSRect(x: 5, y: 4.5, width: coverSize, height: coverSize)
+        coverView.frame = NSRect(x: 3, y: (height - coverSize) / 2, width: coverSize, height: coverSize)
 
-        let showButtons = Settings.nowPlayingShowTrackButtons && width >= 138
+        let showButtons = Settings.nowPlayingShowTrackButtons && width >= 116
         prevButton.isHidden = !showButtons
         nextButton.isHidden = !showButtons
 
         let rightInset: CGFloat
         if showButtons {
             let btnY = (height - Metrics.trackBtnHeight) / 2
-            nextButton.frame = NSRect(x: width - Metrics.trackBtnWidth - 4, y: btnY, width: Metrics.trackBtnWidth, height: Metrics.trackBtnHeight)
-            prevButton.frame = NSRect(x: nextButton.frame.minX - Metrics.trackBtnWidth - 2, y: btnY, width: Metrics.trackBtnWidth, height: Metrics.trackBtnHeight)
-            rightInset = width - prevButton.frame.minX + 4
+            nextButton.frame = NSRect(x: width - Metrics.trackBtnWidth - 3, y: btnY, width: Metrics.trackBtnWidth, height: Metrics.trackBtnHeight)
+            prevButton.frame = NSRect(x: nextButton.frame.minX - Metrics.trackBtnWidth - 1, y: btnY, width: Metrics.trackBtnWidth, height: Metrics.trackBtnHeight)
+            rightInset = width - prevButton.frame.minX + 3
         } else {
-            rightInset = 6
+            rightInset = 4
         }
 
-        let textX = coverView.frame.maxX + 5
+        let textX = coverView.frame.maxX + 4
         let textWidth = max(10, width - textX - rightInset)
-        titleLabel.frame = NSRect(x: textX, y: 8, width: textWidth, height: 14)
+        titleLabel.frame = NSRect(x: textX, y: 7, width: textWidth, height: 16)
         lightWall.frame = NSRect(x: 0, y: 0, width: width, height: height)
 
         // 手势层覆盖封面与歌名区，不遮挡右侧可选切歌按钮
-        let gestureWidth = showButtons ? max(40, prevButton.frame.minX - 2) : width
+        let gestureWidth = showButtons ? max(36, prevButton.frame.minX - 2) : width
         gestureCatcher.frame = NSRect(x: 0, y: 0, width: gestureWidth, height: height)
     }
 

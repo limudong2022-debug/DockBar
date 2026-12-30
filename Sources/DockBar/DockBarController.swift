@@ -89,12 +89,21 @@ final class DockBarController: NSObject, NSTouchBarDelegate {
     private var mode: Mode = .dock
     private var actionTile: DockTile?
     private var actionWindows: [DockAppMenu.WindowItem] = []
+    private var controlSliderDismissWorkItem: DispatchWorkItem?
+    private lazy var systemControlsWidget: SystemControlsWidget = {
+        let w = SystemControlsWidget()
+        w.onRequestSlider = { [weak self] kind in
+            self?.presentControlSlider(kind: kind)
+        }
+        return w
+    }()
     private lazy var widgetHost: WidgetHost = {
         let host = WidgetHost(widgets: [
             ClockWidget(),
             SystemMonitorWidget(),
             NowPlayingWidget(),
-            QuickActionsWidget()
+            QuickActionsWidget(),
+            systemControlsWidget
         ])
         host.onStripNeedsUpdate = { [weak self] in
             guard let self, self.isStarted, Settings.enabled, self.mode == .dock else { return }
@@ -289,6 +298,8 @@ final class DockBarController: NSObject, NSTouchBarDelegate {
     }
 
     private func presentDock(forceDismiss: Bool) {
+        controlSliderDismissWorkItem?.cancel()
+        controlSliderDismissWorkItem = nil
         mode = .dock
         actionTile = nil
         actionWindows = []
@@ -300,6 +311,8 @@ final class DockBarController: NSObject, NSTouchBarDelegate {
     }
 
     private func presentActions(for tile: DockTile) {
+        controlSliderDismissWorkItem?.cancel()
+        controlSliderDismissWorkItem = nil
         DebugLog.write("presentActions begin app=\(tile.displayName)")
         mode = .actions
         actionTile = tile
@@ -309,6 +322,122 @@ final class DockBarController: NSObject, NSTouchBarDelegate {
         touchBar.defaultItemIdentifiers = [actionsID]
         presentNow(reason: "actions")
         DebugLog.write("presentActions ready windows=\(actionWindows.count)")
+    }
+
+    /// 点击内置「亮度/音量」图标后，在 Touch Bar 临时展开全宽可拖滑控制条（无操作 4.5 秒自动返回 Dock）。
+    private func presentControlSlider(kind: SystemHardwareController.ControlKind) {
+        lastInteractionAt = Date()
+        mode = .actions
+        actionTile = nil
+        actionWindows = []
+        rebuildControlSliderBar(kind: kind)
+        TouchBarBridge.dismiss(touchBar)
+        touchBar.defaultItemIdentifiers = [actionsID]
+        presentNow(reason: "control-slider")
+        scheduleControlSliderDismiss()
+    }
+
+    private func scheduleControlSliderDismiss() {
+        controlSliderDismissWorkItem?.cancel()
+        let item = DispatchWorkItem { [weak self] in
+            guard let self, self.mode == .actions, self.actionTile == nil else { return }
+            self.systemControlsWidget.syncIcons()
+            self.presentDock(forceDismiss: false)
+        }
+        controlSliderDismissWorkItem = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + 4.5, execute: item)
+    }
+
+    private func rebuildControlSliderBar(kind: SystemHardwareController.ControlKind) {
+        actionsStackView.arrangedSubviews.forEach { $0.removeFromSuperview() }
+
+        let back = TouchBarChipButton(title: "返回", style: .neutral)
+        back.onTap = { [weak self] in
+            self?.lastInteractionAt = Date()
+            self?.systemControlsWidget.syncIcons()
+            self?.presentDock(forceDismiss: false)
+        }
+        actionsStackView.addArrangedSubview(back)
+
+        let titleText = (kind == .brightness) ? "☀ 亮度" : "🔊 音量"
+        let titleLabel = NSTextField(labelWithString: titleText)
+        titleLabel.textColor = .white
+        titleLabel.font = .systemFont(ofSize: 13, weight: .semibold)
+        titleLabel.isBezeled = false
+        titleLabel.drawsBackground = false
+        actionsStackView.addArrangedSubview(titleLabel)
+
+        let initialValue = (kind == .brightness) ? SystemHardwareController.getBrightness() : SystemHardwareController.getVolume()
+        let pctLabel = NSTextField(labelWithString: "\(Int((initialValue * 100).rounded()))%")
+        pctLabel.textColor = .white
+        pctLabel.font = .monospacedDigitSystemFont(ofSize: 13, weight: .bold)
+        pctLabel.isBezeled = false
+        pctLabel.drawsBackground = false
+        pctLabel.alignment = .right
+        pctLabel.translatesAutoresizingMaskIntoConstraints = false
+        pctLabel.widthAnchor.constraint(equalToConstant: 40).isActive = true
+
+        let sliderWidth = max(240, actionsVisibleViewportWidth() - (kind == .volume ? 320 : 250))
+        let slider = TouchBarControlSliderView(frame: NSRect(x: 0, y: 0, width: sliderWidth, height: Metrics.barHeight))
+        slider.translatesAutoresizingMaskIntoConstraints = false
+        slider.widthAnchor.constraint(equalToConstant: sliderWidth).isActive = true
+        slider.heightAnchor.constraint(equalToConstant: Metrics.barHeight).isActive = true
+        slider.value = initialValue
+        slider.fillColor = (kind == .brightness) ? .systemYellow : Settings.touchBarTheme.accentColor
+        slider.onValueChanged = { [weak self] val in
+            self?.lastInteractionAt = Date()
+            self?.scheduleControlSliderDismiss()
+            switch kind {
+            case .brightness:
+                SystemHardwareController.setBrightness(val)
+            case .volume:
+                SystemHardwareController.setVolume(val)
+            }
+            pctLabel.stringValue = "\(Int((val * 100).rounded()))%"
+        }
+
+        if kind == .volume {
+            let muteTitle = SystemHardwareController.isMuted() ? "取消静音" : "静音"
+            let muteChip = TouchBarChipButton(title: muteTitle, style: SystemHardwareController.isMuted() ? .destructive : .neutral)
+            muteChip.onTap = { [weak self] in
+                self?.lastInteractionAt = Date()
+                self?.scheduleControlSliderDismiss()
+                let muted = SystemHardwareController.toggleMute()
+                muteChip.setTitle(muted ? "取消静音" : "静音")
+                muteChip.apply(style: muted ? .destructive : .neutral)
+                self?.systemControlsWidget.syncIcons()
+            }
+            actionsStackView.addArrangedSubview(muteChip)
+        }
+
+        let minusChip = TouchBarChipButton(title: "−", style: .neutral)
+        minusChip.onTap = { [weak self] in
+            self?.lastInteractionAt = Date()
+            self?.scheduleControlSliderDismiss()
+            let next = (kind == .brightness)
+                ? SystemHardwareController.stepBrightness(delta: -0.0625)
+                : SystemHardwareController.stepVolume(delta: -0.0625)
+            slider.value = next
+            pctLabel.stringValue = "\(Int((next * 100).rounded()))%"
+        }
+        actionsStackView.addArrangedSubview(minusChip)
+        actionsStackView.addArrangedSubview(slider)
+        actionsStackView.addArrangedSubview(pctLabel)
+
+        let plusChip = TouchBarChipButton(title: "+", style: .neutral)
+        plusChip.onTap = { [weak self] in
+            self?.lastInteractionAt = Date()
+            self?.scheduleControlSliderDismiss()
+            let next = (kind == .brightness)
+                ? SystemHardwareController.stepBrightness(delta: 0.0625)
+                : SystemHardwareController.stepVolume(delta: 0.0625)
+            slider.value = next
+            pctLabel.stringValue = "\(Int((next * 100).rounded()))%"
+        }
+        actionsStackView.addArrangedSubview(plusChip)
+
+        actionsStackView.layoutSubtreeIfNeeded()
+        applyActionsViewport(resetScroll: true)
     }
 
     private func presentNow(reason: String) {

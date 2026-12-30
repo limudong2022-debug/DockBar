@@ -252,7 +252,10 @@ final class SystemMonitorWidget: NSObject, TouchBarWidget {
         viewport.fixedHeight = Metrics.barHeight
         viewport.frame = NSRect(x: 0, y: 0, width: width, height: Metrics.barHeight)
         viewport.invalidateIntrinsicContentSize()
-        Settings.touchBarTheme.applyKeycapStyle(to: viewport)
+        // 无框铺满 OLED Touch Bar，释放边框与内边距空间给大字号指标
+        viewport.wantsLayer = true
+        viewport.layer?.backgroundColor = NSColor.clear.cgColor
+        viewport.layer?.borderWidth = 0
         monitorView.frame = viewport.bounds
         monitorView.theme = Settings.touchBarTheme
         monitorView.mode = mode
@@ -314,7 +317,7 @@ final class SystemMonitorWidget: NSObject, TouchBarWidget {
     }
 }
 
-// MARK: - 监控绘制视图
+// MARK: - 无框全高监控绘制视图
 
 private final class SystemMonitorCanvasView: NSView {
     var snapshot = SystemMetricsSnapshot()
@@ -333,7 +336,7 @@ private final class SystemMonitorCanvasView: NSView {
     private struct MetricCell {
         let label: String
         let value: String
-        let ratio: CGFloat?     // 0...1 用于绘制底部微型进度条
+        let ratio: CGFloat?     // 0...1 用于绘制底部进度条
         let color: NSColor
     }
 
@@ -350,24 +353,24 @@ private final class SystemMonitorCanvasView: NSView {
         super.draw(dirtyRect)
         if isPressed {
             theme.highlightBackground.setFill()
-            NSBezierPath(roundedRect: bounds, xRadius: theme.keycapCornerRadius, yRadius: theme.keycapCornerRadius).fill()
+            NSBezierPath(roundedRect: bounds, xRadius: 5, yRadius: 5).fill()
         }
 
         let cells = buildCells()
         guard !cells.isEmpty else { return }
 
-        let padX: CGFloat = 6
+        let padX: CGFloat = 2
         let gap: CGFloat = 4
         let availWidth = max(10, bounds.width - padX * 2 - gap * CGFloat(max(0, cells.count - 1)))
         let cellWidth = availWidth / CGFloat(cells.count)
 
         for (index, cell) in cells.enumerated() {
             let x = padX + CGFloat(index) * (cellWidth + gap)
-            drawCell(cell, in: NSRect(x: x, y: 2, width: cellWidth, height: bounds.height - 4))
+            drawCell(cell, in: NSRect(x: x, y: 0, width: cellWidth, height: bounds.height))
             if index < cells.count - 1 {
                 let sepX = x + cellWidth + gap / 2
-                NSColor.white.withAlphaComponent(0.10).setFill()
-                NSRect(x: sepX, y: 7, width: 0.5, height: bounds.height - 14).fill()
+                NSColor.white.withAlphaComponent(0.14).setFill()
+                NSRect(x: sepX, y: 5, width: 0.75, height: bounds.height - 10).fill()
             }
         }
     }
@@ -384,7 +387,7 @@ private final class SystemMonitorCanvasView: NSView {
                     color: loadColor(for: snapshot.cpuPercent)
                 ),
                 MetricCell(
-                    label: "MEM \(Int(snapshot.memoryPercent.rounded()))%",
+                    label: "内存 \(Int(snapshot.memoryPercent.rounded()))%",
                     value: memUsedStr,
                     ratio: CGFloat(snapshot.memoryPercent / 100.0),
                     color: loadColor(for: snapshot.memoryPercent)
@@ -393,13 +396,13 @@ private final class SystemMonitorCanvasView: NSView {
         case .powerNetDetail:
             var list: [MetricCell] = [
                 MetricCell(
-                    label: "NET",
+                    label: "下载",
                     value: "↓\(formatRate(snapshot.downloadBytesPerSec))",
                     ratio: nil,
                     color: theme.accentColor
                 ),
                 MetricCell(
-                    label: "UP",
+                    label: "上传",
                     value: "↑\(formatRate(snapshot.uploadBytesPerSec))",
                     ratio: nil,
                     color: NSColor.systemTeal
@@ -411,7 +414,7 @@ private final class SystemMonitorCanvasView: NSView {
                 if let mins = snapshot.timeRemainingMinutes, !snapshot.isCharging {
                     rem = "\(mins / 60)h\(mins % 60)m"
                 } else {
-                    rem = snapshot.isCharging ? "充电" : "BAT"
+                    rem = snapshot.isCharging ? "充电" : "电量"
                 }
                 list.append(MetricCell(
                     label: rem,
@@ -470,19 +473,27 @@ private final class SystemMonitorCanvasView: NSView {
 
     private func drawCell(_ cell: MetricCell, in rect: NSRect) {
         let labelAttrs: [NSAttributedString.Key: Any] = [
-            .font: NSFont.systemFont(ofSize: 7.0, weight: .semibold),
-            .foregroundColor: NSColor.white.withAlphaComponent(0.55)
+            .font: NSFont.systemFont(ofSize: 9.0, weight: .bold),
+            .foregroundColor: cell.color.withAlphaComponent(0.92)
         ]
+
+        // 数值尽量放大到 13.5pt，列宽较紧时自动微缩避免裁切
+        var valFontSize: CGFloat = 13.5
+        while valFontSize > 10.0 {
+            let w = (cell.value as NSString).size(withAttributes: [.font: NSFont.monospacedDigitSystemFont(ofSize: valFontSize, weight: .bold)]).width
+            if w <= rect.width - 1 { break }
+            valFontSize -= 0.5
+        }
         let valueAttrs: [NSAttributedString.Key: Any] = [
-            .font: NSFont.monospacedDigitSystemFont(ofSize: 9.5, weight: .semibold),
-            .foregroundColor: NSColor.white.withAlphaComponent(0.95)
+            .font: NSFont.monospacedDigitSystemFont(ofSize: valFontSize, weight: .bold),
+            .foregroundColor: NSColor.white
         ]
 
         let lSize = (cell.label as NSString).size(withAttributes: labelAttrs)
         let vSize = (cell.value as NSString).size(withAttributes: valueAttrs)
 
-        let labelY = rect.maxY - lSize.height - 0.5
-        let valueY = (cell.ratio != nil) ? rect.minY + 4.5 : rect.minY + 3.0
+        let labelY = rect.maxY - lSize.height + 0.5
+        let valueY = (cell.ratio != nil) ? rect.minY + 3.5 : rect.minY + 2.0
 
         (cell.label as NSString).draw(
             at: NSPoint(x: rect.midX - lSize.width / 2, y: labelY),
@@ -494,16 +505,16 @@ private final class SystemMonitorCanvasView: NSView {
         )
 
         if let ratio = cell.ratio {
-            let barH: CGFloat = 2.0
-            let barW = max(12, rect.width - 4)
+            let barH: CGFloat = 2.5
+            let barW = max(14, rect.width - 2)
             let barX = rect.midX - barW / 2
-            let barY = rect.minY + 1.0
-            let track = NSBezierPath(roundedRect: NSRect(x: barX, y: barY, width: barW, height: barH), xRadius: 1, yRadius: 1)
-            NSColor.white.withAlphaComponent(0.14).setFill()
+            let barY = rect.minY + 0.5
+            let track = NSBezierPath(roundedRect: NSRect(x: barX, y: barY, width: barW, height: barH), xRadius: 1.25, yRadius: 1.25)
+            NSColor.white.withAlphaComponent(0.18).setFill()
             track.fill()
 
             let clamped = min(1, max(0.06, ratio))
-            let fill = NSBezierPath(roundedRect: NSRect(x: barX, y: barY, width: barW * clamped, height: barH), xRadius: 1, yRadius: 1)
+            let fill = NSBezierPath(roundedRect: NSRect(x: barX, y: barY, width: barW * clamped, height: barH), xRadius: 1.25, yRadius: 1.25)
             cell.color.setFill()
             fill.fill()
         }

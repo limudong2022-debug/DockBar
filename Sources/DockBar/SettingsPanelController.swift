@@ -49,6 +49,7 @@ final class SettingsPanelController: NSObject, NSWindowDelegate, NSTableViewData
     private let showSysmonSwitch = NSSwitch()
     private let showNowPlayingSwitch = NSSwitch()
     private let showQuickActionsSwitch = NSSwitch()
+    private let showSystemControlsSwitch = NSSwitch()
 
     // MARK: 组件精细配置开关
     private let clock24HourSwitch = NSSwitch()
@@ -497,10 +498,11 @@ final class SettingsPanelController: NSObject, NSWindowDelegate, NSTableViewData
             ]),
             sectionLabel("Touch Bar 小部件"),
             makeCard(rows: [
-                (makeRow(icon: "clock", title: "时钟与日期", accessory: showClockSwitch), 36),
+                (makeRow(icon: "clock", title: "时钟与日期（无框大字）", accessory: showClockSwitch), 36),
                 (makeRow(icon: "cpu", title: "系统监控（CPU / 内存 / 网速 / 电量）", accessory: showSysmonSwitch), 36),
                 (makeRow(icon: "music.note", title: "正在播放（音乐）", accessory: showNowPlayingSwitch), 36),
-                (makeRow(icon: "bolt.fill", title: "快捷操作栏", accessory: showQuickActionsSwitch), 36)
+                (makeRow(icon: "bolt.fill", title: "快捷操作栏", accessory: showQuickActionsSwitch), 36),
+                (makeRow(icon: "sun.max.fill", title: "内置系统控制（亮度 / 音量 / 静音，替代原生控制条）", accessory: showSystemControlsSwitch), 36)
             ]),
             sectionLabel("系统"),
             makeCard(rows: [
@@ -621,6 +623,7 @@ final class SettingsPanelController: NSObject, NSWindowDelegate, NSTableViewData
             (showSysmonSwitch, 11),
             (showNowPlayingSwitch, 12),
             (showQuickActionsSwitch, 13),
+            (showSystemControlsSwitch, 14),
             (clock24HourSwitch, 20),
             (clockSecondsSwitch, 21),
             (clockDateSwitch, 22),
@@ -726,6 +729,7 @@ final class SettingsPanelController: NSObject, NSWindowDelegate, NSTableViewData
         showSysmonSwitch.state = Settings.showSystemMonitorWidget ? .on : .off
         showNowPlayingSwitch.state = Settings.showNowPlaying ? .on : .off
         showQuickActionsSwitch.state = Settings.showQuickActionsWidget ? .on : .off
+        showSystemControlsSwitch.state = Settings.showSystemControlsWidget ? .on : .off
 
         clock24HourSwitch.state = Settings.clockUse24Hour ? .on : .off
         clockSecondsSwitch.state = Settings.clockShowSeconds ? .on : .off
@@ -755,6 +759,7 @@ final class SettingsPanelController: NSObject, NSWindowDelegate, NSTableViewData
         if Settings.showSystemMonitorWidget { parts.append("监控 \(Settings.systemMonitorWidgetWidth)") }
         if Settings.showNowPlaying { parts.append("音乐 \(Settings.nowPlayingWidgetWidth)") }
         if Settings.showQuickActionsWidget { parts.append("快捷 \(Settings.quickActionsWidgetWidth)") }
+        if Settings.showSystemControlsWidget { parts.append("控制 \(Settings.systemControlsWidgetWidth)") }
         parts.append("Dock \(Settings.dockViewportWidth)")
         layoutValueLabel.stringValue = parts.joined(separator: " · ") + "（总宽 \(Settings.touchBarContentWidth)pt）"
         spacingValueLabel.stringValue = "\(Settings.dockIconSpacing)pt"
@@ -810,6 +815,9 @@ final class SettingsPanelController: NSObject, NSWindowDelegate, NSTableViewData
             dock?.reloadWidgets()
         case 13:
             Settings.showQuickActionsWidget = on
+            dock?.reloadWidgets()
+        case 14:
+            Settings.showSystemControlsWidget = on
             dock?.reloadWidgets()
         case 20:
             Settings.clockUse24Hour = on
@@ -1224,6 +1232,9 @@ private final class TouchBarLayoutStripView: NSView {
         if Settings.showQuickActionsWidget {
             list.append(Chip(key: "actions", name: "快捷", width: CGFloat(Settings.quickActionsWidgetWidth), color: .systemGreen))
         }
+        if Settings.showSystemControlsWidget {
+            list.append(Chip(key: "controls", name: "控制", width: CGFloat(Settings.systemControlsWidgetWidth), color: .systemBlue))
+        }
         return Settings.orderedWidgetKeys(list.map(\.key)).compactMap { key in list.first { $0.key == key } }
     }
 
@@ -1304,7 +1315,9 @@ private final class TouchBarLayoutStripView: NSView {
             let sz = text.size(withAttributes: labelAttrs)
             text.draw(at: NSPoint(x: dockRect.midX - sz.width / 2, y: dockRect.midY - sz.height / 2), withAttributes: labelAttrs)
         }
-        ("‹ 控制条" as NSString).draw(at: NSPoint(x: inner.maxX - 44, y: inner.maxY - 11), withAttributes: smallAttrs)
+        if Settings.showControlStrip {
+            ("‹ 控制条" as NSString).draw(at: NSPoint(x: inner.maxX - 44, y: inner.maxY - 11), withAttributes: smallAttrs)
+        }
 
         for item in chipRects {
             drawChip(item.chip, in: item.rect, dimmed: false)
