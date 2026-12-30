@@ -1,0 +1,85 @@
+name: Auto Retry v0.5.0 Universal DMG
+
+# 每 25 分钟自动检查 v0.5.0 Release 是否已发布；未发布则自动尝试编译并发布 Universal DMG。
+# 发布成功后，check 任务会在 3 秒内跳过后续编译，不再消耗 macOS 跑机额度。
+on:
+  workflow_dispatch:
+    inputs:
+      runner:
+        description: 'macOS runner label'
+        required: false
+        default: 'macos-15-intel'
+        type: string
+  schedule:
+    - cron: '*/25 * * * *'
+
+concurrency:
+  group: auto-release-v050
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      needs_release: ${{ steps.probe.outputs.needs_release }}
+    steps:
+      - name: Check if v0.5.0 Release with DMG already exists
+        id: probe
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          COUNT=$(gh release view v0.5.0 -R "${{ github.repository }}" --json assets --jq '[.assets[] | select(.name | endswith(".dmg"))] | length' 2>/dev/null || echo 0)
+          if [ "${COUNT:-0}" -ge 1 ]; then
+            echo "v0.5.0 DMG already published! Skipping build."
+            echo "needs_release=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "v0.5.0 DMG not yet published. Triggering macOS build."
+            echo "needs_release=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  build:
+    needs: check
+    if: needs.check.outputs.needs_release == 'true'
+    runs-on: ${{ inputs.runner || 'macos-15-intel' }}
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Ensure cmake is installed
+        run: |
+          if ! command -v cmake >/dev/null 2>&1; then
+            brew install cmake
+          fi
+
+      - name: Build Universal MediaRemoteAdapter.framework (arm64 + x86_64)
+        run: |
+          chmod +x scripts/build-mediaremote-adapter.sh scripts/build.sh scripts/bump-version.sh
+          ./scripts/build-mediaremote-adapter.sh
+
+      - name: Build Universal DockBar.app & DMG
+        run: ./scripts/build.sh dmg --universal
+
+      - name: Upload DMG artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: DockBar-v0.5.0-Universal-DMG
+          path: build/DockBar-*-universal.dmg
+
+      - name: Publish v0.5.0 GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          DMG="$(ls build/DockBar-*-universal.dmg | head -n 1)"
+          gh release delete v0.5.0 -R "${{ github.repository }}" --yes 2>/dev/null || true
+          gh release create v0.5.0 "$DMG" \
+            -R "${{ github.repository }}" \
+            --target mster \
+            --title "DockBar v0.5.0 (Intel & Apple Silicon Universal)" \
+            --notes "个性化升级版 DockBar v0.5.0（Intel x86_64 + Apple Silicon arm64 双架构通用）：
+          - 时钟与系统监控去掉外框，铺满 30pt 全高大字显示（时间 15.5pt 粗体、指标 13.5pt 粗体）
+          - 快捷操作图标无框全高放大（15.5pt）
+          - 音乐栏默认宽度收窄至 106pt，保留彩虹光墙与点击/滑切/长按手势
+          - 新增内置系统控制组件（亮度/音量按住左右滑调节 + 短按展开全宽滑块 + 一键静音），默认隐藏宽大的原生 Control Strip"
