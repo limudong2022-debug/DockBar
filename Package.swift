@@ -7,7 +7,10 @@ let package = Package(
     targets: [
         .executableTarget(
             name: "DockBar",
-            path: "Sources/DockBar"
+            path: "Sources/DockBar",
+            linkerSettings: [
+                .linkedFramework("IOKit")
+            ]
         )
     ]
 )

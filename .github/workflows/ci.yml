@@ -3,13 +3,16 @@ name: CI
 on:
   pull_request:
   push:
-    branches: [mster]
+    branches: [mster, main]
 
 jobs:
   build:
-    runs-on: macos-latest
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
 
-      - name: Swift build
-        run: swift build -c release
+      - name: Build Swift (x86_64 Intel)
+        run: swift build -c release --arch x86_64
+
+      - name: Build Swift (arm64 Apple Silicon)
+        run: swift build -c release --arch arm64

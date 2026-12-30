@@ -1,14 +1,9 @@
 import AppKit
 
-/// 运行时接入 macOS 26+ 系统玻璃材质（Liquid Glass）。
-/// 项目 SDK（15.x）低于玻璃 API 门控版本，编译期无 NSGlassEffectView，
-/// 直接写死旧材质会让面板在 macOS 26/27 上不是系统玻璃样式；
-/// 这里按类名动态创建 + KVC 设置 contentView（实测 glass 会自动把 contentView 撳满自身）。
-/// 旧系统无此类时回退窗口背景毛玻璃，样式退化为旧版但不破版。
+/// 运行时接入 macOS 26+ 系统玻璃材质（Liquid Glass），旧系统自动回退为窗口背景毛玻璃。
 private enum GlassSurface {
     static var available: Bool { NSClassFromString("NSGlassEffectView") != nil }
 
-    /// 整窗玻璃底：content 装入后自动填满宿主。
     static func host(content: NSView) -> NSView {
         if let glassType = NSClassFromString("NSGlassEffectView") as? NSView.Type {
             let glass = glassType.init()
@@ -32,41 +27,64 @@ private enum GlassSurface {
     }
 }
 
-/// DockBar 设置面板：macOS 系统 Settings 侧边栏风（v2 精修）。
-/// 无内容区大标题（页面身份 = 侧边栏选中态）、侧边栏悬停态、
-/// 行高 36、分隔线内缩对齐文字、版本/状态收进侧边栏底部、退出为弱化红字行。
-/// 业务逻辑与旧版一致。
+/// DockBar 个性化设置面板：
+/// - 通用：Dock 显示 + 四大组件总开关 + 系统权限
+/// - 布局与外观：自由拖拽分区画布（所有组件可改宽/排序/左右切换）+ 统一键帽主题 + 图标间距
+/// - 组件配置：时钟 / 系统监控 / 音乐播放精细开关
+/// - 快捷操作：内置系统操作 + 自定义 Shell / AppleScript / 网址 / 应用增删改查
 final class SettingsPanelController: NSObject, NSWindowDelegate, NSTableViewDataSource, NSTableViewDelegate {
     private weak var dock: DockBarController?
     private var window: NSWindow?
     private var navRows: [NavRowView] = []
     private let accent = NSColor.controlAccentColor
 
-    // MARK: 开关（NSSwitch：state == .on 语义与原 checkbox 一致）
+    // MARK: 通用开关
     private let enabledSwitch = NSSwitch()
     private let runningOnlySwitch = NSSwitch()
     private let hideFinderSwitch = NSSwitch()
     private let showTrashSwitch = NSSwitch()
     private let showControlStripSwitch = NSSwitch()
-    private let showQuotaSwitch = NSSwitch()
-    /// 额度页上的同名开关：NSSwitch 不能同时挂在两个父视图（会“被偷走”）,
-    /// 两页各一个实例，toggleChanged → reloadFromSettings 统一回填状态。
-    private let quotaPageSwitch = NSSwitch()
-    private let showNowPlayingSwitch = NSSwitch()
 
+    private let showClockSwitch = NSSwitch()
+    private let showSysmonSwitch = NSSwitch()
+    private let showNowPlayingSwitch = NSSwitch()
+    private let showQuickActionsSwitch = NSSwitch()
+
+    // MARK: 组件精细配置开关
+    private let clock24HourSwitch = NSSwitch()
+    private let clockSecondsSwitch = NSSwitch()
+    private let clockDateSwitch = NSSwitch()
+
+    private let sysmonCPUSwitch = NSSwitch()
+    private let sysmonMemorySwitch = NSSwitch()
+    private let sysmonNetworkSwitch = NSSwitch()
+    private let sysmonBatterySwitch = NSSwitch()
+
+    private let nowPlayingButtonsSwitch = NSSwitch()
+    private let quickActionsLabelsSwitch = NSSwitch()
+
+    // MARK: 布局与主题控件
     private let layoutStrip = TouchBarLayoutStripView()
     private let layoutValueLabel = NSTextField(labelWithString: "")
     private let spacingSlider = NSSlider()
     private let spacingValueLabel = NSTextField(labelWithString: "")
+    private let themeControl = NSSegmentedControl()
+
+    // MARK: 快捷操作列表控件
+    private let actionsScroll = NSScrollView()
+    private let actionsTable = NSTableView()
+    private let addActionButton = NSButton(title: "新增…", target: nil, action: nil)
+    private let editActionButton = NSButton(title: "编辑…", target: nil, action: nil)
+    private let testActionButton = NSButton(title: "测试", target: nil, action: nil)
+    private let moveUpActionButton = NSButton(title: "上移", target: nil, action: nil)
+    private let moveDownActionButton = NSButton(title: "下移", target: nil, action: nil)
+    private let deleteActionButton = NSButton(title: "删除", target: nil, action: nil)
+    private let resetActionsButton = NSButton(title: "恢复默认", target: nil, action: nil)
+    private var quickActions: [QuickActionItem] = []
+
+    // MARK: 侧边栏底部状态
     private let statusFooterLabel = NSTextField(labelWithString: "")
     private let versionFooterLabel = NSTextField(labelWithString: "")
-
-    private let orderScroll = NSScrollView()
-    private let orderTable = NSTableView()
-    private let moveUpButton = NSButton(title: "上移", target: nil, action: nil)
-    private let moveDownButton = NSButton(title: "下移", target: nil, action: nil)
-    private var orderEntries: [MagpieQuotaEntry] = []
-
     private let tabView = NSTabView()
 
     init(dock: DockBarController) {
@@ -78,12 +96,12 @@ final class SettingsPanelController: NSObject, NSWindowDelegate, NSTableViewData
         let win = window ?? makeWindow()
         window = win
         reloadFromSettings()
-        reloadQuotaOrderList()
+        reloadQuickActionsTable()
         NSApp.activate(ignoringOtherApps: true)
         win.makeKeyAndOrderFront(nil)
         win.center()
         DebugLog.write(
-            "settingsPanel.visible=\(win.isVisible) enabled=\(Settings.enabled) widget=\(Settings.quotaWidgetWidth) dock=\(Settings.dockViewportWidth) spacing=\(Settings.dockIconSpacing) order=\(Settings.quotaOrderKeys.count)"
+            "settingsPanel.visible=\(win.isVisible) enabled=\(Settings.enabled) widgets=\(Settings.totalEnabledWidgetsWidth) dock=\(Settings.dockViewportWidth) theme=\(Settings.touchBarTheme.rawValue)"
         )
     }
 
@@ -91,7 +109,7 @@ final class SettingsPanelController: NSObject, NSWindowDelegate, NSTableViewData
 
     private func makeWindow() -> NSWindow {
         let win = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 660, height: 470),
+            contentRect: NSRect(x: 0, y: 0, width: 700, height: 530),
             styleMask: [.titled, .closable, .resizable, .fullSizeContentView],
             backing: .buffered,
             defer: false
@@ -100,15 +118,12 @@ final class SettingsPanelController: NSObject, NSWindowDelegate, NSTableViewData
         win.titlebarAppearsTransparent = true
         win.isReleasedWhenClosed = false
         win.delegate = self
-        win.minSize = NSSize(width: 620, height: 400)
+        win.minSize = NSSize(width: 640, height: 450)
 
         let root = NSView()
         root.translatesAutoresizingMaskIntoConstraints = false
-        // 整窗 Liquid Glass 底（SDK 旧时回退毛玻璃材质）；root 变为玻璃的 contentView
         let backdrop = GlassSurface.host(content: root)
 
-        // 侧边栏（透明浮层：整窗玻璃底下导航行直接浮在玻璃上，对齐 System Settings；
-        // 旧系统回退时为无背景普通视图，不破版）
         let sidebar = NSView()
         sidebar.translatesAutoresizingMaskIntoConstraints = false
         root.addSubview(sidebar)
@@ -118,7 +133,12 @@ final class SettingsPanelController: NSObject, NSWindowDelegate, NSTableViewData
         appTitle.translatesAutoresizingMaskIntoConstraints = false
         sidebar.addSubview(appTitle)
 
-        let navs: [(String, String)] = [("通用", "gearshape"), ("布局", "slider.horizontal.3"), ("额度", "gauge")]
+        let navs: [(String, String)] = [
+            ("通用", "gearshape"),
+            ("布局与外观", "slider.horizontal.3"),
+            ("组件配置", "square.grid.2x2"),
+            ("快捷操作", "bolt.fill")
+        ]
         for (i, nav) in navs.enumerated() {
             let row = makeNavRow(title: nav.0, icon: nav.1, index: i)
             row.translatesAutoresizingMaskIntoConstraints = false
@@ -132,7 +152,6 @@ final class SettingsPanelController: NSObject, NSWindowDelegate, NSTableViewData
             ])
         }
 
-        // 侧边栏底部 footer：状态 + 版本（成熟产品惯例位置）
         let footerSeparator = AppearanceAwareLine()
         footerSeparator.wantsLayer = true
         footerSeparator.translatesAutoresizingMaskIntoConstraints = false
@@ -149,12 +168,12 @@ final class SettingsPanelController: NSObject, NSWindowDelegate, NSTableViewData
         versionFooterLabel.translatesAutoresizingMaskIntoConstraints = false
         sidebar.addSubview(versionFooterLabel)
 
-        // 内容区（无大标题，页面身份 = 侧边栏选中态）
         tabView.tabViewType = .noTabsNoBorder
         tabView.translatesAutoresizingMaskIntoConstraints = false
         tabView.addTabViewItem(makeTab(id: "general", label: "通用", page: makeGeneralPage()))
-        tabView.addTabViewItem(makeTab(id: "layout", label: "布局", page: makeLayoutPage()))
-        tabView.addTabViewItem(makeTab(id: "quota", label: "额度", page: makeQuotaPage()))
+        tabView.addTabViewItem(makeTab(id: "layout", label: "布局与外观", page: makeLayoutPage()))
+        tabView.addTabViewItem(makeTab(id: "widgets", label: "组件配置", page: makeWidgetsConfigPage()))
+        tabView.addTabViewItem(makeTab(id: "actions", label: "快捷操作", page: makeQuickActionsPage()))
         root.addSubview(tabView)
 
         NSLayoutConstraint.activate([
@@ -178,9 +197,9 @@ final class SettingsPanelController: NSObject, NSWindowDelegate, NSTableViewData
             versionFooterLabel.leadingAnchor.constraint(equalTo: sidebar.leadingAnchor, constant: 16),
             versionFooterLabel.bottomAnchor.constraint(equalTo: sidebar.bottomAnchor, constant: -12),
 
-            tabView.topAnchor.constraint(equalTo: root.topAnchor, constant: 40),
-            tabView.leadingAnchor.constraint(equalTo: sidebar.trailingAnchor, constant: 24),
-            tabView.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -24),
+            tabView.topAnchor.constraint(equalTo: root.topAnchor, constant: 38),
+            tabView.leadingAnchor.constraint(equalTo: sidebar.trailingAnchor, constant: 20),
+            tabView.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -20),
             tabView.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -14)
         ])
 
@@ -188,8 +207,8 @@ final class SettingsPanelController: NSObject, NSWindowDelegate, NSTableViewData
 
         wireToggles()
         wireLayoutControls()
-        configureOrderTable()
-        wireOrderButtons()
+        configureActionsTable()
+        wireQuickActionButtons()
         selectNav(0)
         return win
     }
@@ -201,7 +220,7 @@ final class SettingsPanelController: NSObject, NSWindowDelegate, NSTableViewData
         return item
     }
 
-    // MARK: - 侧边栏导航（含悬停态）
+    // MARK: - 侧边栏导航
 
     private final class NavRowView: NSView {
         var onSelect: (() -> Void)?
@@ -239,10 +258,10 @@ final class SettingsPanelController: NSObject, NSWindowDelegate, NSTableViewData
 
         override func updateTrackingAreas() {
             super.updateTrackingAreas()
-            if tracking == nil {
-                tracking = NSTrackingArea(rect: bounds, options: [.mouseEnteredAndExited, .activeInKeyWindow], owner: self)
-                addTrackingArea(tracking!)
-            }
+            if let tracking { removeTrackingArea(tracking) }
+            let area = NSTrackingArea(rect: bounds, options: [.mouseEnteredAndExited, .activeInKeyWindow], owner: self)
+            addTrackingArea(area)
+            tracking = area
         }
 
         override func mouseEntered(with event: NSEvent) {
@@ -255,7 +274,6 @@ final class SettingsPanelController: NSObject, NSWindowDelegate, NSTableViewData
             applyBackground()
         }
 
-        /// 悬停/选中背景跟随外观刷新（含系统切深浅色时重算）
         override func viewDidChangeEffectiveAppearance() {
             super.viewDidChangeEffectiveAppearance()
             applyBackground()
@@ -298,7 +316,7 @@ final class SettingsPanelController: NSObject, NSWindowDelegate, NSTableViewData
         tabView.selectTabViewItem(at: index)
     }
 
-    // MARK: - 页面构建（分组卡片）
+    // MARK: - 页面与卡片构建
 
     private func sectionLabel(_ text: String) -> NSTextField {
         let label = NSTextField(labelWithString: text)
@@ -307,9 +325,13 @@ final class SettingsPanelController: NSObject, NSWindowDelegate, NSTableViewData
         return label
     }
 
-    /// 行：图标 + 文字（或自定义视图）+ 弹性空白 + 附件（开关/按钮）
-    private func makeRow(icon: String, title: String? = nil, titleColor: NSColor = .labelColor,
-                         custom: NSView? = nil, accessory: NSView? = nil) -> NSView {
+    private func makeRow(
+        icon: String,
+        title: String? = nil,
+        titleColor: NSColor = .labelColor,
+        custom: NSView? = nil,
+        accessory: NSView? = nil
+    ) -> NSView {
         let row = NSStackView()
         row.orientation = .horizontal
         row.alignment = .centerY
@@ -338,8 +360,6 @@ final class SettingsPanelController: NSObject, NSWindowDelegate, NSTableViewData
         return row
     }
 
-    /// layer 颜色跟随外观变化：cgColor 是一次性快照，设置窗口复用（window ?? makeWindow），
-    /// 系统切深浅色后不重绘就会白底白字/黑底黑字。
     private final class AppearanceAwareCard: NSView {
         override var wantsUpdateLayer: Bool { true }
         override init(frame frameRect: NSRect) {
@@ -371,7 +391,10 @@ final class SettingsPanelController: NSObject, NSWindowDelegate, NSTableViewData
         }
     }
 
-    /// 行高 36；分隔线从文字起点开始（System Settings 细节）
+    private final class FlippedClipDocumentView: NSView {
+        override var isFlipped: Bool { true }
+    }
+
     private func makeCard(rows: [(NSView, CGFloat)]) -> NSView {
         let card = AppearanceAwareCard()
         card.translatesAutoresizingMaskIntoConstraints = false
@@ -380,14 +403,14 @@ final class SettingsPanelController: NSObject, NSWindowDelegate, NSTableViewData
         stack.orientation = .vertical
         stack.alignment = .leading
         stack.spacing = 0
-        stack.edgeInsets = NSEdgeInsets(top: 5, left: 16, bottom: 5, right: 16)
+        stack.edgeInsets = NSEdgeInsets(top: 4, left: 14, bottom: 4, right: 14)
         stack.translatesAutoresizingMaskIntoConstraints = false
         card.addSubview(stack)
         NSLayoutConstraint.activate([
-            stack.topAnchor.constraint(equalTo: card.topAnchor, constant: 5),
-            stack.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 16),
-            stack.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -16),
-            stack.bottomAnchor.constraint(equalTo: card.bottomAnchor, constant: -5)
+            stack.topAnchor.constraint(equalTo: card.topAnchor, constant: 4),
+            stack.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 14),
+            stack.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -14),
+            stack.bottomAnchor.constraint(equalTo: card.bottomAnchor, constant: -4)
         ])
 
         for (i, entry) in rows.enumerated() {
@@ -408,7 +431,6 @@ final class SettingsPanelController: NSObject, NSWindowDelegate, NSTableViewData
                 NSLayoutConstraint.activate([
                     wrapper.widthAnchor.constraint(equalTo: stack.widthAnchor),
                     wrapper.heightAnchor.constraint(equalToConstant: 1),
-                    // 内缩：从图标+间距之后的文字起点开始（图标 18 + 间距 8）
                     line.leadingAnchor.constraint(equalTo: wrapper.leadingAnchor, constant: 26),
                     line.trailingAnchor.constraint(equalTo: wrapper.trailingAnchor),
                     line.centerYAnchor.constraint(equalTo: wrapper.centerYAnchor),
@@ -419,53 +441,66 @@ final class SettingsPanelController: NSObject, NSWindowDelegate, NSTableViewData
         return card
     }
 
-    private func page(_ views: [NSView]) -> NSView {
+    /// 自动支持垂直滚动的页面容器，确保所有设置项在小屏 MacBook Pro 上也能完整访问。
+    private func scrollablePage(_ views: [NSView]) -> NSView {
+        let scroll = NSScrollView()
+        scroll.borderType = .noBorder
+        scroll.drawsBackground = false
+        scroll.hasVerticalScroller = true
+        scroll.hasHorizontalScroller = false
+        scroll.autohidesScrollers = true
+        scroll.translatesAutoresizingMaskIntoConstraints = false
+
+        let doc = FlippedClipDocumentView()
+        doc.translatesAutoresizingMaskIntoConstraints = false
+
         let stack = NSStackView()
         stack.orientation = .vertical
         stack.alignment = .leading
         stack.spacing = 8
         stack.translatesAutoresizingMaskIntoConstraints = false
         views.forEach { stack.addArrangedSubview($0) }
-        // 卡片等宽元素填满页面宽度
         for view in views where !(view is NSTextField) {
             view.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
         }
-        let page = NSView()
-        stack.translatesAutoresizingMaskIntoConstraints = false
-        page.addSubview(stack)
+
+        doc.addSubview(stack)
+        scroll.documentView = doc
+
         NSLayoutConstraint.activate([
-            stack.topAnchor.constraint(equalTo: page.topAnchor, constant: 6),
-            stack.leadingAnchor.constraint(equalTo: page.leadingAnchor, constant: 4),
-            stack.trailingAnchor.constraint(equalTo: page.trailingAnchor, constant: -4),
-            stack.bottomAnchor.constraint(lessThanOrEqualTo: page.bottomAnchor, constant: -8)
+            doc.widthAnchor.constraint(equalTo: scroll.contentView.widthAnchor),
+            stack.topAnchor.constraint(equalTo: doc.topAnchor, constant: 4),
+            stack.leadingAnchor.constraint(equalTo: doc.leadingAnchor, constant: 4),
+            stack.trailingAnchor.constraint(equalTo: doc.trailingAnchor, constant: -8),
+            stack.bottomAnchor.constraint(equalTo: doc.bottomAnchor, constant: -10)
         ])
-        return page
+        return scroll
     }
 
-    // MARK: - Pages
+    // MARK: - 4 个设置页
 
     private func makeGeneralPage() -> NSView {
         let permissionsRow = makeRow(icon: "lock.shield", title: "检查切换权限…", titleColor: accent)
-        let permGesture = NSClickGestureRecognizer(target: self, action: #selector(checkPermissions))
-        permissionsRow.addGestureRecognizer(permGesture)
+        permissionsRow.addGestureRecognizer(NSClickGestureRecognizer(target: self, action: #selector(checkPermissions)))
 
         let quitRow = makeRow(icon: "power", title: "退出 DockBar", titleColor: .systemRed)
-        let quitGesture = NSClickGestureRecognizer(target: self, action: #selector(quitApp))
-        quitRow.addGestureRecognizer(quitGesture)
+        quitRow.addGestureRecognizer(NSClickGestureRecognizer(target: self, action: #selector(quitApp)))
 
-        return page([
+        return scrollablePage([
             sectionLabel("Dock 显示"),
             makeCard(rows: [
                 (makeRow(icon: "dock.rectangle", title: "在 Touch Bar 上显示 Dock", accessory: enabledSwitch), 36),
                 (makeRow(icon: "rectangle.stack", title: "只显示正在运行的 App", accessory: runningOnlySwitch), 36),
                 (makeRow(icon: "macwindow", title: "隐藏 Finder", accessory: hideFinderSwitch), 36),
                 (makeRow(icon: "trash", title: "显示废纸篓", accessory: showTrashSwitch), 36),
-                (makeRow(icon: "slider.horizontal.3", title: "显示系统控制条（音量等）", accessory: showControlStripSwitch), 36)
+                (makeRow(icon: "slider.horizontal.3", title: "右侧保留系统控制条（音量/亮度等）", accessory: showControlStripSwitch), 36)
             ]),
-            sectionLabel("左侧组件"),
+            sectionLabel("Touch Bar 小部件"),
             makeCard(rows: [
-                (makeRow(icon: "gauge", title: "显示平台额度（Magpie）", accessory: showQuotaSwitch), 36),
-                (makeRow(icon: "music.note", title: "显示正在播放（音乐，任意播放器）", accessory: showNowPlayingSwitch), 36)
+                (makeRow(icon: "clock", title: "时钟与日期", accessory: showClockSwitch), 36),
+                (makeRow(icon: "cpu", title: "系统监控（CPU / 内存 / 网速 / 电量）", accessory: showSysmonSwitch), 36),
+                (makeRow(icon: "music.note", title: "正在播放（音乐）", accessory: showNowPlayingSwitch), 36),
+                (makeRow(icon: "bolt.fill", title: "快捷操作栏", accessory: showQuickActionsSwitch), 36)
             ]),
             sectionLabel("系统"),
             makeCard(rows: [
@@ -476,91 +511,155 @@ final class SettingsPanelController: NSObject, NSWindowDelegate, NSTableViewData
     }
 
     private func makeLayoutPage() -> NSView {
-        let hint = NSTextField(labelWithString: "拖分隔条改额度宽度；拖组件色块换顺序、跨过 Dock 区换左右侧")
-        hint.font = .systemFont(ofSize: 11)
-        hint.textColor = .secondaryLabelColor
-        layoutValueLabel.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
+        layoutValueLabel.font = .monospacedDigitSystemFont(ofSize: 10.5, weight: .regular)
         layoutValueLabel.textColor = .secondaryLabelColor
+        layoutValueLabel.lineBreakMode = .byTruncatingMiddle
+
         spacingValueLabel.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
         spacingValueLabel.textColor = .secondaryLabelColor
 
         let stripCard = makeCard(rows: [
-            (makeRow(icon: "hand.draw", title: "拖分隔条改宽度；拖色块换顺序 / 左右侧"), 26),
-            (layoutStrip, 44),
-            (makeRow(icon: "ruler", custom: layoutValueLabel), 22)
+            (makeRow(icon: "hand.draw", title: "拖色块边缘改任意组件宽度；拖色块本体换顺序或跨 Dock 换左右侧"), 28),
+            (layoutStrip, 48),
+            (makeRow(icon: "ruler", custom: layoutValueLabel), 24)
         ])
 
-        let spacingRow = makeRow(icon: "arrow.left.and.right", title: "图标间距", custom: spacingSlider, accessory: spacingValueLabel)
+        let themeRow = makeRow(icon: "paintbrush", title: "键帽主题", accessory: themeControl)
+        let spacingRow = makeRow(icon: "arrow.left.and.right", title: "Dock 图标间距", custom: spacingSlider, accessory: spacingValueLabel)
 
-        return page([
-            sectionLabel("Touch Bar 分区"),
+        return scrollablePage([
+            sectionLabel("Touch Bar 分区与宽度"),
             stripCard,
-            sectionLabel("图标间距"),
-            makeCard(rows: [(spacingRow, 36)])
+            sectionLabel("视觉与间距"),
+            makeCard(rows: [
+                (themeRow, 38),
+                (spacingRow, 36)
+            ])
         ])
     }
 
-    private func makeQuotaPage() -> NSView {
-        let hint = NSTextField(labelWithString: "选中平台后点上移/下移；顺序会记住，新平台出现在末尾")
-        hint.font = .systemFont(ofSize: 11)
-        hint.textColor = .secondaryLabelColor
+    private func makeWidgetsConfigPage() -> NSView {
+        let musicTip = NSTextField(labelWithString: "音乐手势：短按播放/暂停 · 左滑下一首 · 右滑上一首 · 长按跳回播放器")
+        musicTip.font = .systemFont(ofSize: 11)
+        musicTip.textColor = .secondaryLabelColor
 
-        let orderRow = makeRow(icon: "list.number", custom: orderScroll)
-        // NSScrollView 无 intrinsic 宽度，水平 StackView 会把它压成 0 宽导致列表整块不可见：
-        // 显式撜满（扣除图标 18 + 间距 8），高度在 180 行高内留边距。
+        let monitorTip = NSTextField(labelWithString: "监控与时钟交互：短按切换显示视图 · 长按分别打开「活动监视器」或「日历」")
+        monitorTip.font = .systemFont(ofSize: 11)
+        monitorTip.textColor = .secondaryLabelColor
+
+        return scrollablePage([
+            sectionLabel("时钟与日期"),
+            makeCard(rows: [
+                (makeRow(icon: "clock.badge.checkmark", title: "使用 24 小时制", accessory: clock24HourSwitch), 36),
+                (makeRow(icon: "stopwatch", title: "常驻显示秒数", accessory: clockSecondsSwitch), 36),
+                (makeRow(icon: "calendar", title: "显示日期与星期", accessory: clockDateSwitch), 36)
+            ]),
+            sectionLabel("系统监控指标"),
+            makeCard(rows: [
+                (makeRow(icon: "cpu", title: "显示 CPU 占用率", accessory: sysmonCPUSwitch), 36),
+                (makeRow(icon: "memorychip", title: "显示内存占用率", accessory: sysmonMemorySwitch), 36),
+                (makeRow(icon: "network", title: "显示实时下载网速", accessory: sysmonNetworkSwitch), 36),
+                (makeRow(icon: "battery.100", title: "显示电池电量与充电状态", accessory: sysmonBatterySwitch), 36)
+            ]),
+            monitorTip,
+            sectionLabel("音乐播放"),
+            makeCard(rows: [
+                (makeRow(icon: "backward.end.alt.fill", title: "在音乐组件右侧显示 ⏮ / ⏭ 切歌按钮", accessory: nowPlayingButtonsSwitch), 36)
+            ]),
+            musicTip
+        ])
+    }
+
+    private func makeQuickActionsPage() -> NSView {
+        let listRow = makeRow(icon: "list.bullet", custom: actionsScroll)
         NSLayoutConstraint.activate([
-            orderScroll.widthAnchor.constraint(equalTo: orderRow.widthAnchor, constant: -26),
-            orderScroll.heightAnchor.constraint(equalToConstant: 168)
+            actionsScroll.widthAnchor.constraint(equalTo: listRow.widthAnchor, constant: -26),
+            actionsScroll.heightAnchor.constraint(equalToConstant: 196)
         ])
 
-        let buttonRow = NSStackView(views: [moveUpButton, moveDownButton])
-        buttonRow.orientation = .horizontal
-        buttonRow.spacing = 8
-        buttonRow.translatesAutoresizingMaskIntoConstraints = false
+        let leftBtns = NSStackView(views: [addActionButton, editActionButton, testActionButton, deleteActionButton])
+        leftBtns.orientation = .horizontal
+        leftBtns.spacing = 6
+        leftBtns.translatesAutoresizingMaskIntoConstraints = false
 
-        return page([
-            sectionLabel("显示"),
+        let rightBtns = NSStackView(views: [moveUpActionButton, moveDownActionButton, resetActionsButton])
+        rightBtns.orientation = .horizontal
+        rightBtns.spacing = 6
+        rightBtns.translatesAutoresizingMaskIntoConstraints = false
+
+        let hint = NSTextField(labelWithString: "支持添加内置系统操作、Shell 命令、AppleScript、网址或应用；拖动「布局与外观」里的「快捷」色块可调宽度。")
+        hint.font = .systemFont(ofSize: 11)
+        hint.textColor = .secondaryLabelColor
+        hint.maximumNumberOfLines = 2
+        hint.lineBreakMode = .byWordWrapping
+
+        return scrollablePage([
+            sectionLabel("显示选项"),
             makeCard(rows: [
-                (makeRow(icon: "gauge", title: "显示平台额度（Magpie）", accessory: quotaPageSwitch), 36)
+                (makeRow(icon: "tag", title: "按钮上同时显示文字标签（关闭时为紧凑图标）", accessory: quickActionsLabelsSwitch), 36)
             ]),
-            sectionLabel("平台顺序"),
+            sectionLabel("快捷按钮列表"),
             makeCard(rows: [
-                (orderRow, 180),
-                (makeRow(icon: "arrow.up.arrow.down", title: "调整顺序", accessory: buttonRow), 36)
+                (listRow, 208),
+                (makeRow(icon: "plus.circle", custom: leftBtns), 36),
+                (makeRow(icon: "arrow.up.arrow.down", custom: rightBtns), 36)
             ]),
             hint
         ])
     }
 
-    // MARK: - Wiring
+    // MARK: - 事件绑定
 
     private func wireToggles() {
-        for sw in [enabledSwitch, runningOnlySwitch, hideFinderSwitch, showTrashSwitch,
-                   showControlStripSwitch, showQuotaSwitch, quotaPageSwitch, showNowPlayingSwitch] {
+        let map: [(NSSwitch, Int)] = [
+            (enabledSwitch, 1),
+            (runningOnlySwitch, 2),
+            (hideFinderSwitch, 3),
+            (showTrashSwitch, 4),
+            (showControlStripSwitch, 5),
+            (showClockSwitch, 10),
+            (showSysmonSwitch, 11),
+            (showNowPlayingSwitch, 12),
+            (showQuickActionsSwitch, 13),
+            (clock24HourSwitch, 20),
+            (clockSecondsSwitch, 21),
+            (clockDateSwitch, 22),
+            (sysmonCPUSwitch, 30),
+            (sysmonMemorySwitch, 31),
+            (sysmonNetworkSwitch, 32),
+            (sysmonBatterySwitch, 33),
+            (nowPlayingButtonsSwitch, 40),
+            (quickActionsLabelsSwitch, 50)
+        ]
+        for (sw, tag) in map {
+            sw.tag = tag
             sw.target = self
             sw.action = #selector(toggleChanged(_:))
         }
-        enabledSwitch.tag = 1
-        runningOnlySwitch.tag = 2
-        hideFinderSwitch.tag = 3
-        showTrashSwitch.tag = 4
-        showControlStripSwitch.tag = 5
-        showQuotaSwitch.tag = 6
-        quotaPageSwitch.tag = 6
-        showNowPlayingSwitch.tag = 7
     }
 
     private func wireLayoutControls() {
         layoutStrip.translatesAutoresizingMaskIntoConstraints = false
-        layoutStrip.onWidgetWidthChanged = { [weak self] widget in
-            self?.applyWidgetWidth(widget, present: false)
+        layoutStrip.onWidgetWidthChanged = { [weak self] key, width in
+            self?.applyWidgetWidth(key: key, width: width, present: false)
         }
-        layoutStrip.onWidgetWidthCommitted = { [weak self] widget in
-            self?.applyWidgetWidth(widget, present: true)
+        layoutStrip.onWidgetWidthCommitted = { [weak self] key, width in
+            self?.applyWidgetWidth(key: key, width: width, present: true)
         }
         layoutStrip.onLayoutCommitted = { [weak self] in
             self?.dock?.reloadWidgets()
+            self?.refreshValueLabels()
         }
+
+        let themes = TouchBarTheme.allCases
+        themeControl.segmentCount = themes.count
+        themeControl.segmentStyle = .rounded
+        themeControl.trackingMode = .selectOne
+        for (i, theme) in themes.enumerated() {
+            themeControl.setLabel(theme.displayName, forSegment: i)
+        }
+        themeControl.target = self
+        themeControl.action = #selector(themeChanged(_:))
 
         spacingSlider.minValue = Double(Settings.dockIconSpacingRange.lowerBound)
         spacingSlider.maxValue = Double(Settings.dockIconSpacingRange.upperBound)
@@ -571,35 +670,47 @@ final class SettingsPanelController: NSObject, NSWindowDelegate, NSTableViewData
         spacingSlider.widthAnchor.constraint(greaterThanOrEqualToConstant: 180).isActive = true
     }
 
-    private func wireOrderButtons() {
-        moveUpButton.bezelStyle = .rounded
-        moveUpButton.target = self
-        moveUpButton.action = #selector(moveQuotaUp)
-        moveUpButton.translatesAutoresizingMaskIntoConstraints = false
-        moveDownButton.bezelStyle = .rounded
-        moveDownButton.target = self
-        moveDownButton.action = #selector(moveQuotaDown)
-        moveDownButton.translatesAutoresizingMaskIntoConstraints = false
+    private func configureActionsTable() {
+        actionsTable.dataSource = self
+        actionsTable.delegate = self
+        actionsTable.rowHeight = 32
+        let col = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("action"))
+        col.title = ""
+        actionsTable.addTableColumn(col)
+        actionsTable.headerView = nil
+        actionsTable.allowsMultipleSelection = false
+        actionsTable.backgroundColor = .clear
+        actionsTable.doubleAction = #selector(editQuickAction)
+        actionsTable.target = self
 
-        orderScroll.borderType = .noBorder
-        orderScroll.backgroundColor = .clear
-        orderScroll.drawsBackground = false
-        orderScroll.translatesAutoresizingMaskIntoConstraints = false
+        actionsScroll.documentView = actionsTable
+        actionsScroll.hasVerticalScroller = true
+        actionsScroll.borderType = .noBorder
+        actionsScroll.backgroundColor = .clear
+        actionsScroll.drawsBackground = false
+        actionsScroll.translatesAutoresizingMaskIntoConstraints = false
     }
 
-    private func configureOrderTable() {
-        orderTable.dataSource = self
-        orderTable.delegate = self
-        orderTable.rowHeight = 26
-        let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("quota"))
-        column.title = ""
-        orderTable.addTableColumn(column)
-        orderTable.headerView = nil
-        orderTable.allowsMultipleSelection = false
-        orderTable.backgroundColor = .clear
-        orderScroll.documentView = orderTable
-        orderScroll.hasVerticalScroller = true
+    private func wireQuickActionButtons() {
+        let buttons: [(NSButton, Selector)] = [
+            (addActionButton, #selector(addQuickAction)),
+            (editActionButton, #selector(editQuickAction)),
+            (testActionButton, #selector(testQuickAction)),
+            (deleteActionButton, #selector(deleteQuickAction)),
+            (moveUpActionButton, #selector(moveQuickActionUp)),
+            (moveDownActionButton, #selector(moveQuickActionDown)),
+            (resetActionsButton, #selector(resetQuickActions))
+        ]
+        for (btn, sel) in buttons {
+            btn.bezelStyle = .rounded
+            btn.controlSize = .small
+            btn.target = self
+            btn.action = sel
+            btn.translatesAutoresizingMaskIntoConstraints = false
+        }
     }
+
+    // MARK: - 状态同步
 
     private func reloadFromSettings() {
         let available = TouchBarBridge.isAvailable
@@ -610,11 +721,27 @@ final class SettingsPanelController: NSObject, NSWindowDelegate, NSTableViewData
         hideFinderSwitch.state = Settings.hideFinder ? .on : .off
         showTrashSwitch.state = Settings.showTrash ? .on : .off
         showControlStripSwitch.state = Settings.showControlStrip ? .on : .off
-        showQuotaSwitch.state = Settings.showQuotaWidgets ? .on : .off
-        quotaPageSwitch.state = showQuotaSwitch.state
-        showNowPlayingSwitch.state = Settings.showNowPlaying ? .on : .off
 
-        layoutStrip.setWidgetWidth(CGFloat(Settings.quotaWidgetWidth))
+        showClockSwitch.state = Settings.showClockWidget ? .on : .off
+        showSysmonSwitch.state = Settings.showSystemMonitorWidget ? .on : .off
+        showNowPlayingSwitch.state = Settings.showNowPlaying ? .on : .off
+        showQuickActionsSwitch.state = Settings.showQuickActionsWidget ? .on : .off
+
+        clock24HourSwitch.state = Settings.clockUse24Hour ? .on : .off
+        clockSecondsSwitch.state = Settings.clockShowSeconds ? .on : .off
+        clockDateSwitch.state = Settings.clockShowDate ? .on : .off
+
+        sysmonCPUSwitch.state = Settings.sysmonShowCPU ? .on : .off
+        sysmonMemorySwitch.state = Settings.sysmonShowMemory ? .on : .off
+        sysmonNetworkSwitch.state = Settings.sysmonShowNetwork ? .on : .off
+        sysmonBatterySwitch.state = Settings.sysmonShowBattery ? .on : .off
+
+        nowPlayingButtonsSwitch.state = Settings.nowPlayingShowTrackButtons ? .on : .off
+        quickActionsLabelsSwitch.state = Settings.quickActionsShowLabels ? .on : .off
+
+        if let idx = TouchBarTheme.allCases.firstIndex(of: Settings.touchBarTheme) {
+            themeControl.selectedSegment = idx
+        }
         spacingSlider.doubleValue = Double(Settings.dockIconSpacing)
         refreshValueLabels()
 
@@ -623,16 +750,29 @@ final class SettingsPanelController: NSObject, NSWindowDelegate, NSTableViewData
     }
 
     private func refreshValueLabels() {
-        layoutValueLabel.stringValue =
-            "额度 \(Settings.quotaWidgetWidth)pt · 音乐 \(Settings.showNowPlaying ? Settings.nowPlayingWidgetWidth : 0)pt · Dock \(Settings.dockViewportWidth)pt（总宽 \(Settings.touchBarContentWidth)）"
+        var parts: [String] = []
+        if Settings.showClockWidget { parts.append("时钟 \(Settings.clockWidgetWidth)") }
+        if Settings.showSystemMonitorWidget { parts.append("监控 \(Settings.systemMonitorWidgetWidth)") }
+        if Settings.showNowPlaying { parts.append("音乐 \(Settings.nowPlayingWidgetWidth)") }
+        if Settings.showQuickActionsWidget { parts.append("快捷 \(Settings.quickActionsWidgetWidth)") }
+        parts.append("Dock \(Settings.dockViewportWidth)")
+        layoutValueLabel.stringValue = parts.joined(separator: " · ") + "（总宽 \(Settings.touchBarContentWidth)pt）"
         spacingValueLabel.stringValue = "\(Settings.dockIconSpacing)pt"
-        layoutStrip.setWidgetWidth(CGFloat(Settings.quotaWidgetWidth))
+        layoutStrip.needsDisplay = true
     }
 
-    private func applyWidgetWidth(_ widget: CGFloat, present: Bool) {
-        Settings.quotaWidgetWidth = Int(widget.rounded())
+    private func applyWidgetWidth(key: String, width: CGFloat, present: Bool) {
+        Settings.setWidgetWidth(Int(width.rounded()), for: key)
         refreshValueLabels()
         dock?.applyWidthsFromSettings(present: present)
+    }
+
+    @objc private func themeChanged(_ sender: NSSegmentedControl) {
+        let all = TouchBarTheme.allCases
+        let idx = sender.selectedSegment
+        guard all.indices.contains(idx) else { return }
+        Settings.touchBarTheme = all[idx]
+        dock?.applyThemeFromSettings()
     }
 
     @objc private func spacingSliderChanged(_ sender: NSSlider) {
@@ -642,27 +782,61 @@ final class SettingsPanelController: NSObject, NSWindowDelegate, NSTableViewData
     }
 
     @objc private func toggleChanged(_ sender: NSSwitch) {
+        let on = sender.state == .on
         switch sender.tag {
         case 1:
-            Settings.enabled = sender.state == .on
-            dock?.setEnabled(Settings.enabled)
+            Settings.enabled = on
+            dock?.setEnabled(on)
         case 2:
-            Settings.showPinned = sender.state != .on
+            Settings.showPinned = !on
             dock?.reloadFromSettings()
         case 3:
-            Settings.hideFinder = sender.state == .on
+            Settings.hideFinder = on
             dock?.reloadFromSettings()
         case 4:
-            Settings.showTrash = sender.state == .on
+            Settings.showTrash = on
             dock?.reloadFromSettings()
         case 5:
-            Settings.showControlStrip = sender.state == .on
+            Settings.showControlStrip = on
             dock?.reloadLayout()
-        case 6:
-            Settings.showQuotaWidgets = sender.state == .on
+        case 10:
+            Settings.showClockWidget = on
             dock?.reloadWidgets()
-        case 7:
-            Settings.showNowPlaying = sender.state == .on
+        case 11:
+            Settings.showSystemMonitorWidget = on
+            dock?.reloadWidgets()
+        case 12:
+            Settings.showNowPlaying = on
+            dock?.reloadWidgets()
+        case 13:
+            Settings.showQuickActionsWidget = on
+            dock?.reloadWidgets()
+        case 20:
+            Settings.clockUse24Hour = on
+            dock?.reloadWidgets()
+        case 21:
+            Settings.clockShowSeconds = on
+            dock?.reloadWidgets()
+        case 22:
+            Settings.clockShowDate = on
+            dock?.reloadWidgets()
+        case 30:
+            Settings.sysmonShowCPU = on
+            dock?.reloadWidgets()
+        case 31:
+            Settings.sysmonShowMemory = on
+            dock?.reloadWidgets()
+        case 32:
+            Settings.sysmonShowNetwork = on
+            dock?.reloadWidgets()
+        case 33:
+            Settings.sysmonShowBattery = on
+            dock?.reloadWidgets()
+        case 40:
+            Settings.nowPlayingShowTrackButtons = on
+            dock?.reloadWidgets()
+        case 50:
+            Settings.quickActionsShowLabels = on
             dock?.reloadWidgets()
         default:
             break
@@ -670,75 +844,138 @@ final class SettingsPanelController: NSObject, NSWindowDelegate, NSTableViewData
         reloadFromSettings()
     }
 
-    private func reloadQuotaOrderList() {
-        MagpieQuotaStore.shared.refresh(force: true) { [weak self] entries in
-            guard let self else { return }
-            if Settings.quotaOrderKeys.isEmpty, !entries.isEmpty {
-                Settings.quotaOrderKeys = entries.map(\.key)
-            } else if !entries.isEmpty {
-                Settings.quotaOrderKeys = Settings.orderedQuotaEntries(entries).map(\.key)
-            }
-            self.orderEntries = Settings.orderedQuotaEntries(entries)
-            self.orderTable.reloadData()
-            if self.orderTable.numberOfRows > 0, self.orderTable.selectedRow < 0 {
-                self.orderTable.selectRowIndexes(IndexSet(integer: 0), byExtendingSelection: false)
-            }
+    // MARK: - 快捷操作 CRUD
+
+    private func reloadQuickActionsTable() {
+        quickActions = Settings.quickActions
+        actionsTable.reloadData()
+        if actionsTable.numberOfRows > 0, actionsTable.selectedRow < 0 {
+            actionsTable.selectRowIndexes(IndexSet(integer: 0), byExtendingSelection: false)
         }
     }
 
-    private func persistOrderAndRefreshTouchBar() {
-        Settings.quotaOrderKeys = orderEntries.map(\.key)
-        orderTable.reloadData()
+    private func persistQuickActionsAndReload(selecting row: Int? = nil) {
+        Settings.quickActions = quickActions
+        actionsTable.reloadData()
+        if let row, row >= 0, row < quickActions.count {
+            actionsTable.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+        }
         dock?.reloadWidgets()
-        DebugLog.write("quotaOrder keys=\(Settings.quotaOrderKeys.joined(separator: "|"))")
     }
 
-    @objc private func moveQuotaUp() {
-        let row = orderTable.selectedRow
-        guard row > 0, row < orderEntries.count else { return }
-        orderEntries.swapAt(row, row - 1)
-        persistOrderAndRefreshTouchBar()
-        orderTable.selectRowIndexes(IndexSet(integer: row - 1), byExtendingSelection: false)
+    @objc private func addQuickAction() {
+        presentQuickActionEditor(existing: nil) { [weak self] newItem in
+            guard let self else { return }
+            self.quickActions.append(newItem)
+            self.persistQuickActionsAndReload(selecting: self.quickActions.count - 1)
+        }
     }
 
-    @objc private func moveQuotaDown() {
-        let row = orderTable.selectedRow
-        guard row >= 0, row < orderEntries.count - 1 else { return }
-        orderEntries.swapAt(row, row + 1)
-        persistOrderAndRefreshTouchBar()
-        orderTable.selectRowIndexes(IndexSet(integer: row + 1), byExtendingSelection: false)
+    @objc private func editQuickAction() {
+        let row = actionsTable.selectedRow
+        guard row >= 0, row < quickActions.count else { return }
+        let existing = quickActions[row]
+        presentQuickActionEditor(existing: existing) { [weak self] updated in
+            guard let self, row < self.quickActions.count else { return }
+            self.quickActions[row] = updated
+            self.persistQuickActionsAndReload(selecting: row)
+        }
     }
+
+    @objc private func testQuickAction() {
+        let row = actionsTable.selectedRow
+        guard row >= 0, row < quickActions.count else { return }
+        QuickActionRunner.run(quickActions[row])
+    }
+
+    @objc private func deleteQuickAction() {
+        let row = actionsTable.selectedRow
+        guard row >= 0, row < quickActions.count else { return }
+        quickActions.remove(at: row)
+        persistQuickActionsAndReload(selecting: min(row, quickActions.count - 1))
+    }
+
+    @objc private func moveQuickActionUp() {
+        let row = actionsTable.selectedRow
+        guard row > 0, row < quickActions.count else { return }
+        quickActions.swapAt(row, row - 1)
+        persistQuickActionsAndReload(selecting: row - 1)
+    }
+
+    @objc private func moveQuickActionDown() {
+        let row = actionsTable.selectedRow
+        guard row >= 0, row < quickActions.count - 1 else { return }
+        quickActions.swapAt(row, row + 1)
+        persistQuickActionsAndReload(selecting: row + 1)
+    }
+
+    @objc private func resetQuickActions() {
+        quickActions = QuickActionItem.defaultActions
+        persistQuickActionsAndReload(selecting: 0)
+    }
+
+    private func presentQuickActionEditor(existing: QuickActionItem?, onSave: @escaping (QuickActionItem) -> Void) {
+        let editor = QuickActionEditorModal(existing: existing)
+        if let result = editor.run(parent: window) {
+            onSave(result)
+        }
+    }
+
+    // MARK: - NSTableViewDataSource & Delegate
 
     func numberOfRows(in tableView: NSTableView) -> Int {
-        orderEntries.count
+        quickActions.count
     }
 
     func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
-        guard row >= 0, row < orderEntries.count else { return nil }
-        let entry = orderEntries[row]
-        let id = NSUserInterfaceItemIdentifier("quotaCell")
+        guard row >= 0, row < quickActions.count else { return nil }
+        let item = quickActions[row]
+        let id = NSUserInterfaceItemIdentifier("quickActionCell")
         let cell = (tableView.makeView(withIdentifier: id, owner: self) as? NSTableCellView) ?? {
             let view = NSTableCellView()
             view.identifier = id
             return view
         }()
-        let plan = entry.plan.isEmpty ? "" : " · \(entry.plan)"
-        let user = entry.user.isEmpty ? "" : " (\(entry.user))"
-        // 代码创建的 NSTableCellView 不会自动挂 textField（IB 里才自动连线），
-        // 不 addSubview 行内容就是空壳，只有选中高亮胶囊可见。
-        let label = NSTextField(labelWithString: "\(entry.displayName)\(plan)\(user)")
-        label.font = .systemFont(ofSize: 12)
-        label.lineBreakMode = .byTruncatingTail
-        label.translatesAutoresizingMaskIntoConstraints = false
-        cell.addSubview(label)
+        cell.subviews.forEach { $0.removeFromSuperview() }
+
+        let iconImg = tintedSymbol(named: item.symbolName, pointSize: 13, color: accent)
+            ?? tintedSymbol(named: "bolt.fill", pointSize: 13, color: accent)
+        let iconView = NSImageView(image: iconImg ?? NSImage())
+        iconView.translatesAutoresizingMaskIntoConstraints = false
+
+        let titleField = NSTextField(labelWithString: item.title)
+        titleField.font = .systemFont(ofSize: 12.5, weight: .medium)
+        titleField.lineBreakMode = .byTruncatingTail
+        titleField.translatesAutoresizingMaskIntoConstraints = false
+
+        let subField = NSTextField(labelWithString: item.subtitle)
+        subField.font = .systemFont(ofSize: 10.5)
+        subField.textColor = .secondaryLabelColor
+        subField.lineBreakMode = .byTruncatingMiddle
+        subField.translatesAutoresizingMaskIntoConstraints = false
+
+        cell.addSubview(iconView)
+        cell.addSubview(titleField)
+        cell.addSubview(subField)
+
         NSLayoutConstraint.activate([
-            label.leadingAnchor.constraint(equalTo: cell.leadingAnchor, constant: 4),
-            label.trailingAnchor.constraint(lessThanOrEqualTo: cell.trailingAnchor, constant: -4),
-            label.centerYAnchor.constraint(equalTo: cell.centerYAnchor)
+            iconView.leadingAnchor.constraint(equalTo: cell.leadingAnchor, constant: 6),
+            iconView.centerYAnchor.constraint(equalTo: cell.centerYAnchor),
+            iconView.widthAnchor.constraint(equalToConstant: 18),
+
+            titleField.leadingAnchor.constraint(equalTo: iconView.trailingAnchor, constant: 8),
+            titleField.centerYAnchor.constraint(equalTo: cell.centerYAnchor),
+            titleField.widthAnchor.constraint(lessThanOrEqualToConstant: 90),
+
+            subField.leadingAnchor.constraint(equalTo: titleField.trailingAnchor, constant: 10),
+            subField.trailingAnchor.constraint(lessThanOrEqualTo: cell.trailingAnchor, constant: -6),
+            subField.centerYAnchor.constraint(equalTo: cell.centerYAnchor)
         ])
-        cell.textField = label
+        cell.textField = titleField
         return cell
     }
+
+    // MARK: - 权限与退出
 
     @objc private func checkPermissions() {
         AppSwitcher.promptAccessibilityIfNeeded()
@@ -757,9 +994,7 @@ final class SettingsPanelController: NSObject, NSWindowDelegate, NSTableViewData
         """
         alert.alertStyle = status.automation && sky && status.ax ? .informational : .warning
         alert.addButton(withTitle: "好")
-        if status.automation && sky && status.ax {
-            alert.addButton(withTitle: "打开隐私设置")
-        }
+        alert.addButton(withTitle: "打开隐私设置")
         if let window {
             alert.beginSheetModal(for: window) { resp in
                 if resp == .alertSecondButtonReturn {
@@ -785,28 +1020,182 @@ final class SettingsPanelController: NSObject, NSWindowDelegate, NSTableViewData
     }
 }
 
-// MARK: - Layout strip
+// MARK: - 快捷操作编辑弹窗
+
+private final class QuickActionEditorModal: NSObject {
+    private let existingID: String
+    private let typePopup = NSPopUpButton()
+    private let builtinPopup = NSPopUpButton()
+    private let titleField = NSTextField()
+    private let symbolField = NSTextField()
+    private let payloadField = NSTextField()
+    private let payloadLabel = NSTextField(labelWithString: "执行内容")
+
+    init(existing: QuickActionItem?) {
+        self.existingID = existing?.id ?? UUID().uuidString
+        super.init()
+
+        for t in QuickActionItem.ActionType.allCases {
+            typePopup.addItem(withTitle: t.displayName)
+        }
+        for b in QuickActionItem.BuiltinAction.allCases {
+            builtinPopup.addItem(withTitle: b.displayName)
+        }
+
+        if let existing {
+            if let ti = QuickActionItem.ActionType.allCases.firstIndex(of: existing.type) {
+                typePopup.selectItem(at: ti)
+            }
+            if existing.type == .builtin,
+               let b = QuickActionItem.BuiltinAction(rawValue: existing.payload),
+               let bi = QuickActionItem.BuiltinAction.allCases.firstIndex(of: b) {
+                builtinPopup.selectItem(at: bi)
+            }
+            titleField.stringValue = existing.title
+            symbolField.stringValue = existing.symbolName
+            payloadField.stringValue = existing.payload
+        } else {
+            let first = QuickActionItem.BuiltinAction.screenshotArea
+            titleField.stringValue = first.defaultTitle
+            symbolField.stringValue = first.defaultSymbol
+            payloadField.stringValue = first.rawValue
+        }
+
+        typePopup.target = self
+        typePopup.action = #selector(typeChanged)
+        builtinPopup.target = self
+        builtinPopup.action = #selector(builtinChanged)
+    }
+
+    func run(parent: NSWindow?) -> QuickActionItem? {
+        let alert = NSAlert()
+        alert.messageText = "编辑快捷操作"
+        alert.informativeText = "可绑定系统内置功能、Shell 脚本、AppleScript、网址或应用。"
+        alert.addButton(withTitle: "保存")
+        alert.addButton(withTitle: "取消")
+
+        let container = NSView(frame: NSRect(x: 0, y: 0, width: 380, height: 175))
+
+        func addRow(y: CGFloat, label: String, control: NSView) {
+            let lbl = NSTextField(labelWithString: label)
+            lbl.frame = NSRect(x: 0, y: y + 3, width: 78, height: 18)
+            lbl.font = .systemFont(ofSize: 12)
+            container.addSubview(lbl)
+            control.frame = NSRect(x: 84, y: y, width: 292, height: 24)
+            container.addSubview(control)
+        }
+
+        addRow(y: 146, label: "操作类型", control: typePopup)
+        addRow(y: 112, label: "按钮名称", control: titleField)
+        addRow(y: 78, label: "SF 图标", control: symbolField)
+
+        payloadLabel.frame = NSRect(x: 0, y: 47, width: 78, height: 18)
+        payloadLabel.font = .systemFont(ofSize: 12)
+        container.addSubview(payloadLabel)
+
+        builtinPopup.frame = NSRect(x: 84, y: 44, width: 292, height: 24)
+        payloadField.frame = NSRect(x: 84, y: 44, width: 292, height: 24)
+        container.addSubview(builtinPopup)
+        container.addSubview(payloadField)
+
+        let symbolTip = NSTextField(labelWithString: "常用 SF 图标：terminal / globe / camera.viewfinder / lock.fill / sparkles / folder")
+        symbolTip.font = .systemFont(ofSize: 10)
+        symbolTip.textColor = .secondaryLabelColor
+        symbolTip.frame = NSRect(x: 0, y: 8, width: 376, height: 28)
+        symbolTip.maximumNumberOfLines = 2
+        container.addSubview(symbolTip)
+
+        syncFieldsVisibility()
+        alert.accessoryView = container
+
+        let response = alert.runModal()
+        guard response == .alertFirstButtonReturn else { return nil }
+
+        let types = QuickActionItem.ActionType.allCases
+        let selectedType = types[max(0, min(typePopup.indexOfSelectedItem, types.count - 1))]
+        let title = titleField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        let symbol = symbolField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        let payload: String
+        if selectedType == .builtin {
+            let builtins = QuickActionItem.BuiltinAction.allCases
+            let b = builtins[max(0, min(builtinPopup.indexOfSelectedItem, builtins.count - 1))]
+            payload = b.rawValue
+        } else {
+            payload = payloadField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+
+        guard !payload.isEmpty else { return nil }
+        return QuickActionItem(
+            id: existingID,
+            title: title.isEmpty ? "快捷" : title,
+            symbolName: symbol.isEmpty ? "bolt.fill" : symbol,
+            type: selectedType,
+            payload: payload
+        )
+    }
+
+    @objc private func typeChanged() {
+        syncFieldsVisibility()
+    }
+
+    @objc private func builtinChanged() {
+        let builtins = QuickActionItem.BuiltinAction.allCases
+        let idx = builtinPopup.indexOfSelectedItem
+        guard builtins.indices.contains(idx) else { return }
+        let b = builtins[idx]
+        titleField.stringValue = b.defaultTitle
+        symbolField.stringValue = b.defaultSymbol
+        payloadField.stringValue = b.rawValue
+    }
+
+    private func syncFieldsVisibility() {
+        let types = QuickActionItem.ActionType.allCases
+        let idx = max(0, min(typePopup.indexOfSelectedItem, types.count - 1))
+        let type = types[idx]
+        let isBuiltin = type == .builtin
+        builtinPopup.isHidden = !isBuiltin
+        payloadField.isHidden = isBuiltin
+
+        switch type {
+        case .builtin:
+            payloadLabel.stringValue = "内置功能"
+        case .shell:
+            payloadLabel.stringValue = "Shell 命令"
+            payloadField.placeholderString = "例如：open -a Terminal ~/Projects"
+        case .appleScript:
+            payloadLabel.stringValue = "脚本内容"
+            payloadField.placeholderString = "例如：beep 1"
+        case .openURL:
+            payloadLabel.stringValue = "目标网址"
+            payloadField.placeholderString = "例如：https://github.com"
+        case .openApp:
+            payloadLabel.stringValue = "应用名称"
+            payloadField.placeholderString = "例如：Safari 或 /Applications/Visual Studio Code.app"
+        }
+    }
+}
+
+// MARK: - 通用多组件布局拖拽画布
 
 /// 可视化 Touch Bar 分区（所见即所得拖拽画布）：
-/// [ 左侧组件色块 ] [ 拖分隔条改额度宽 ] [ Dock（顶满） ] [ 右侧组件色块 ] ‹ 控制条
-/// 组件色块可横向拖动：换顺序、拖过 Dock 区换左右侧；松手落定并回调重排 Touch Bar。
+/// [ 左侧组件色块 ] [ Dock（顶满） ] [ 右侧组件色块 ] ‹ 控制条
+/// - 拖动任意色块本体：调整顺序，或跨过 Dock 中线切换左右侧
+/// - 拖动任意色块朝向 Dock 的边缘手柄：实时修改该组件宽度
 private final class TouchBarLayoutStripView: NSView {
-    var onWidgetWidthChanged: ((CGFloat) -> Void)?
-    var onWidgetWidthCommitted: ((CGFloat) -> Void)?
-    /// 拖拽落定（顺序或左右侧变化）后回调，Touch Bar 立即重排
+    var onWidgetWidthChanged: ((String, CGFloat) -> Void)?
+    var onWidgetWidthCommitted: ((String, CGFloat) -> Void)?
     var onLayoutCommitted: (() -> Void)?
 
-    private var widgetWidth: CGFloat = 220
-    private let handleWidth: CGFloat = 8
+    private let handleHitPadding: CGFloat = 6
 
     private enum DragMode {
         case none
-        case resize
+        case resize(key: String, side: String, startX: CGFloat, initialWidth: CGFloat)
         case chip(key: String, cursorX: CGFloat)
     }
 
     private var dragMode: DragMode = .none
-    /// 拖拽中的落点预览：side + 插入序号
     private var dropPreview: (side: String, index: Int)?
 
     override var isFlipped: Bool { true }
@@ -821,33 +1210,31 @@ private final class TouchBarLayoutStripView: NSView {
         let color: NSColor
     }
 
-    /// 当前展示的组件芯片（按启用状态 + 设置顺序）
     private var chips: [Chip] {
         var list: [Chip] = []
-        if Settings.showQuotaWidgets {
-            list.append(Chip(key: "quotas", name: "额度", width: CGFloat(Settings.quotaWidgetWidth), color: .systemBlue))
+        if Settings.showClockWidget {
+            list.append(Chip(key: "clock", name: "时钟", width: CGFloat(Settings.clockWidgetWidth), color: .systemTeal))
+        }
+        if Settings.showSystemMonitorWidget {
+            list.append(Chip(key: "sysmon", name: "监控", width: CGFloat(Settings.systemMonitorWidgetWidth), color: .systemOrange))
         }
         if Settings.showNowPlaying {
             list.append(Chip(key: "nowplaying", name: "音乐", width: CGFloat(Settings.nowPlayingWidgetWidth), color: .systemPurple))
         }
+        if Settings.showQuickActionsWidget {
+            list.append(Chip(key: "actions", name: "快捷", width: CGFloat(Settings.quickActionsWidgetWidth), color: .systemGreen))
+        }
         return Settings.orderedWidgetKeys(list.map(\.key)).compactMap { key in list.first { $0.key == key } }
     }
-
-    func setWidgetWidth(_ width: CGFloat) {
-        widgetWidth = width
-        needsDisplay = true
-    }
-
-    // MARK: - 布局几何
 
     private struct ChipRect {
         let chip: Chip
         let rect: NSRect
         let side: String
+        let handleRect: NSRect
     }
 
-    /// 当前（或预览态）的芯片矩形 + Dock 区；拖拽中的芯片从原区抽出。
-    private func geometry() -> (chips: [ChipRect], dockRect: NSRect, handleRect: NSRect?, quotaEdgeX: CGFloat?) {
+    private func geometry() -> (chips: [ChipRect], dockRect: NSRect, chipScale: CGFloat) {
         let inner = bounds.insetBy(dx: 1, dy: 4)
         let height = inner.height
 
@@ -856,70 +1243,51 @@ private final class TouchBarLayoutStripView: NSView {
             visible = visible.filter { $0.key != key }
         }
 
-        // 芯片总宽超限（挤压 Dock）时按比例压缩绘制宽度，避免画布溢出
         let totalPt = visible.reduce(CGFloat(0)) { $0 + $1.width }
         let availablePt = contentWidth - CGFloat(Settings.dockMinWidth)
         let chipScale = totalPt > availablePt ? availablePt / max(totalPt, 1) : 1
 
-        var leftRects: [ChipRect] = []
-        var rightRects: [ChipRect] = []
+        var leftChips: [Chip] = []
+        var rightChips: [Chip] = []
         for chip in visible {
-            let side = Settings.widgetSide(for: chip.key)
-            let rect = NSRect(x: 0, y: 0, width: chip.width * scale * chipScale, height: height)
-            if side == "right" { rightRects.append(ChipRect(chip: chip, rect: rect, side: side)) }
-            else { leftRects.append(ChipRect(chip: chip, rect: rect, side: side)) }
-        }
-
-        // 从左往右摆放
-        var x = inner.minX
-        for index in leftRects.indices {
-            var rect = leftRects[index].rect
-            rect.origin.x = x
-            rect.origin.y = inner.minY
-            leftRects[index] = ChipRect(chip: leftRects[index].chip, rect: rect, side: "left")
-            x += rect.width
-        }
-        let leftEnd = x
-
-        var rightStart = inner.maxX
-        for index in rightRects.indices.reversed() {
-            var rect = rightRects[index].rect
-            rect.origin.x = rightStart - rect.width
-            rect.origin.y = inner.minY
-            rightRects[index] = ChipRect(chip: rightRects[index].chip, rect: rect, side: "right")
-            rightStart = rect.origin.x
-        }
-
-        let dockRect = NSRect(x: leftEnd, y: inner.minY, width: max(0, rightStart - leftEnd), height: height)
-
-        // 额度芯片宽度手柄：额度在左侧启用时，画在它的右边缘
-        var handleRect: NSRect?
-        var quotaEdgeX: CGFloat?
-        if Settings.showQuotaWidgets, Settings.widgetSide(for: "quotas") != "right" {
-            if let quota = leftRects.first(where: { $0.chip.key == "quotas" }) {
-                quotaEdgeX = quota.rect.maxX
-                handleRect = NSRect(x: quota.rect.maxX - handleWidth / 2, y: inner.minY, width: handleWidth, height: height)
+            if Settings.widgetSide(for: chip.key) == "right" {
+                rightChips.append(chip)
+            } else {
+                leftChips.append(chip)
             }
         }
 
-        return (leftRects + rightRects, dockRect, handleRect, quotaEdgeX)
-    }
+        var leftRects: [ChipRect] = []
+        var x = inner.minX
+        for chip in leftChips {
+            let w = chip.width * scale * chipScale
+            let rect = NSRect(x: x, y: inner.minY, width: w, height: height)
+            let handle = NSRect(x: rect.maxX - 3, y: inner.minY + 4, width: 4, height: height - 8)
+            leftRects.append(ChipRect(chip: chip, rect: rect, side: "left", handleRect: handle))
+            x += w
+        }
+        let leftEnd = x
 
-    // MARK: - 绘制
+        var rightRects: [ChipRect] = []
+        var rightEdge = inner.maxX
+        for chip in rightChips.reversed() {
+            let w = chip.width * scale * chipScale
+            let rect = NSRect(x: rightEdge - w, y: inner.minY, width: w, height: height)
+            let handle = NSRect(x: rect.minX - 1, y: inner.minY + 4, width: 4, height: height - 8)
+            rightRects.insert(ChipRect(chip: chip, rect: rect, side: "right", handleRect: handle), at: 0)
+            rightEdge = rect.minX
+        }
+
+        let dockRect = NSRect(x: leftEnd, y: inner.minY, width: max(0, rightEdge - leftEnd), height: height)
+        return (leftRects + rightRects, dockRect, chipScale)
+    }
 
     override func draw(_ dirtyRect: NSRect) {
         super.draw(dirtyRect)
         let inner = bounds.insetBy(dx: 1, dy: 4)
-        let (chipRects, dockRect, handleRect, _) = geometry()
+        let (chipRects, dockRect, _) = geometry()
 
-        // 三区背景
-        let leftZoneWidth = chipRects.filter { $0.side == "left" }.reduce(CGFloat(0)) { $0 + $1.rect.width }
-        let rightZoneWidth = chipRects.filter { $0.side == "right" }.reduce(CGFloat(0)) { $0 + $1.rect.width }
-        NSColor.systemBlue.withAlphaComponent(0.14).setFill()
-        NSRect(x: inner.minX, y: inner.minY, width: leftZoneWidth, height: inner.height).fill()
-        NSColor.systemPurple.withAlphaComponent(0.14).setFill()
-        NSRect(x: dockRect.maxX, y: inner.minY, width: rightZoneWidth, height: inner.height).fill()
-        NSColor.systemGray.withAlphaComponent(0.20).setFill()
+        NSColor.systemGray.withAlphaComponent(0.18).setFill()
         dockRect.fill()
 
         let labelAttrs: [NSAttributedString.Key: Any] = [
@@ -931,24 +1299,20 @@ private final class TouchBarLayoutStripView: NSView {
             .foregroundColor: NSColor.secondaryLabelColor.withAlphaComponent(0.8)
         ]
 
-        if dockRect.width > 60 {
-            ("Dock（顶满）" as NSString).draw(
-                at: NSPoint(x: dockRect.midX - 28, y: dockRect.midY - 7),
-                withAttributes: labelAttrs
-            )
+        if dockRect.width > 56 {
+            let text = "Dock（顶满）" as NSString
+            let sz = text.size(withAttributes: labelAttrs)
+            text.draw(at: NSPoint(x: dockRect.midX - sz.width / 2, y: dockRect.midY - sz.height / 2), withAttributes: labelAttrs)
         }
-        // 控制条视觉提示（不在自定义区域内，仅示意）
-        ("‹ 控制条" as NSString).draw(
-            at: NSPoint(x: inner.maxX - 46, y: inner.maxY - 11),
-            withAttributes: smallAttrs
-        )
+        ("‹ 控制条" as NSString).draw(at: NSPoint(x: inner.maxX - 44, y: inner.maxY - 11), withAttributes: smallAttrs)
 
-        // 芯片
-        for chipRect in chipRects {
-            drawChip(chipRect.chip, in: chipRect.rect, dimmed: false)
+        for item in chipRects {
+            drawChip(item.chip, in: item.rect, dimmed: false)
+            // 边缘调宽指示条
+            NSColor.white.withAlphaComponent(0.60).setFill()
+            NSBezierPath(roundedRect: item.handleRect, xRadius: 1.5, yRadius: 1.5).fill()
         }
 
-        // 拖拽中的芯片幽灵 + 落点指示
         if case let .chip(key, cursorX) = dragMode,
            let dragged = chips.first(where: { $0.key == key }) {
             let ghostWidth = dragged.width * scale
@@ -956,35 +1320,29 @@ private final class TouchBarLayoutStripView: NSView {
             drawChip(dragged, in: ghostRect, dimmed: false)
 
             if let preview = dropPreview {
-                let x = insertionLineX(preview: preview, dragged: dragged, geometry: (chipRects, dockRect))
-                NSColor.controlAccentColor.withAlphaComponent(0.9).setFill()
+                let x = insertionLineX(preview: preview, geometry: (chipRects, dockRect))
+                NSColor.controlAccentColor.withAlphaComponent(0.95).setFill()
                 NSRect(x: x - 1.5, y: inner.minY + 2, width: 3, height: inner.height - 4).fill()
             }
         }
 
-        // 额度宽度手柄
-        if let handleRect {
-            NSColor.white.withAlphaComponent(0.55).setFill()
-            handleRect.fill()
-        }
-
-        let path = NSBezierPath(roundedRect: bounds, xRadius: 8, yRadius: 8)
+        let border = NSBezierPath(roundedRect: bounds, xRadius: 8, yRadius: 8)
         NSColor.separatorColor.setStroke()
-        path.lineWidth = 1
-        path.stroke()
+        border.lineWidth = 1
+        border.stroke()
     }
 
     private func drawChip(_ chip: Chip, in rect: NSRect, dimmed: Bool) {
         let path = NSBezierPath(roundedRect: rect.insetBy(dx: 1.5, dy: 2), xRadius: 5, yRadius: 5)
-        chip.color.withAlphaComponent(dimmed ? 0.35 : 0.55).setFill()
+        chip.color.withAlphaComponent(dimmed ? 0.35 : 0.58).setFill()
         path.fill()
-        chip.color.withAlphaComponent(0.9).setStroke()
+        chip.color.withAlphaComponent(0.92).setStroke()
         path.lineWidth = 1
         path.stroke()
 
         let attrs: [NSAttributedString.Key: Any] = [
-            .font: NSFont.systemFont(ofSize: 10, weight: .medium),
-            .foregroundColor: NSColor.white.withAlphaComponent(dimmed ? 0.6 : 0.95)
+            .font: NSFont.systemFont(ofSize: 10, weight: .semibold),
+            .foregroundColor: NSColor.white.withAlphaComponent(dimmed ? 0.6 : 0.96)
         ]
         let size = (chip.name as NSString).size(withAttributes: attrs)
         if rect.width >= size.width + 6 {
@@ -995,12 +1353,7 @@ private final class TouchBarLayoutStripView: NSView {
         }
     }
 
-    /// 落点指示线的 x：按预览插入位置计算（芯片已被抽出的几何）
-    private func insertionLineX(
-        preview: (side: String, index: Int),
-        dragged: Chip,
-        geometry: ([ChipRect], NSRect)
-    ) -> CGFloat {
+    private func insertionLineX(preview: (side: String, index: Int), geometry: ([ChipRect], NSRect)) -> CGFloat {
         let (chipRects, dockRect) = geometry
         let innerMinX = bounds.insetBy(dx: 1, dy: 4).minX
         let zone = chipRects.filter { $0.side == preview.side }
@@ -1013,31 +1366,35 @@ private final class TouchBarLayoutStripView: NSView {
         return zone[preview.index].rect.minX
     }
 
-    // MARK: - 交互
+    // MARK: - 鼠标拖拽：边缘调宽 / 本体排序换侧
 
     override func mouseDown(with event: NSEvent) {
         let point = convert(event.locationInWindow, from: nil)
-        let (chipRects, _, handleRect, _) = geometry()
+        let (chipRects, _, _) = geometry()
 
-        // 手柄优先：它叠在额度色块右缘，不先判会把调宽误判成拖拽
-        if let handleRect, handleRect.insetBy(dx: -4, dy: 0).contains(point) {
-            dragMode = .resize
-            update(from: event, commit: false)
+        // 优先命中任意芯片的边缘调宽手柄
+        if let hit = chipRects.first(where: { $0.handleRect.insetBy(dx: -handleHitPadding, dy: -2).contains(point) }) {
+            dragMode = .resize(key: hit.chip.key, side: hit.side, startX: point.x, initialWidth: hit.chip.width)
             return
         }
-        if let hit = chipRects.first(where: { $0.rect.insetBy(dx: -2, dy: 0).contains(point) }) {
+
+        if let hit = chipRects.first(where: { $0.rect.insetBy(dx: -1, dy: 0).contains(point) }) {
             dragMode = .chip(key: hit.chip.key, cursorX: point.x)
             dropPreview = computeDrop(at: point)
             needsDisplay = true
-            return
         }
     }
 
     override func mouseDragged(with event: NSEvent) {
         let point = convert(event.locationInWindow, from: nil)
         switch dragMode {
-        case .resize:
-            update(from: event, commit: false)
+        case let .resize(key, side, startX, initialWidth):
+            let deltaPx = point.x - startX
+            let deltaPt = (side == "right" ? -deltaPx : deltaPx) / max(scale, 0.01)
+            let range = Settings.widgetWidthRange(for: key)
+            let nextWidth = min(max(initialWidth + deltaPt, CGFloat(range.lowerBound)), CGFloat(range.upperBound))
+            onWidgetWidthChanged?(key, nextWidth)
+            needsDisplay = true
         case let .chip(key, _):
             dragMode = .chip(key: key, cursorX: point.x)
             dropPreview = computeDrop(at: point)
@@ -1048,12 +1405,17 @@ private final class TouchBarLayoutStripView: NSView {
     }
 
     override func mouseUp(with event: NSEvent) {
+        let point = convert(event.locationInWindow, from: nil)
         switch dragMode {
-        case .resize:
+        case let .resize(key, side, startX, initialWidth):
+            let deltaPx = point.x - startX
+            let deltaPt = (side == "right" ? -deltaPx : deltaPx) / max(scale, 0.01)
+            let range = Settings.widgetWidthRange(for: key)
+            let nextWidth = min(max(initialWidth + deltaPt, CGFloat(range.lowerBound)), CGFloat(range.upperBound))
             dragMode = .none
-            update(from: event, commit: true)
+            onWidgetWidthCommitted?(key, nextWidth)
+            needsDisplay = true
         case let .chip(key, _):
-            let point = convert(event.locationInWindow, from: nil)
             commitChipDrag(key: key, at: point)
             dragMode = .none
             dropPreview = nil
@@ -1063,15 +1425,14 @@ private final class TouchBarLayoutStripView: NSView {
         }
     }
 
-    /// 鼠标 x → 落点（侧 + 插入序号）；拖拽芯片过 Dock 区中线即换侧，仅拖拽中生效，不会误触发调宽。
     private func computeDrop(at point: CGPoint) -> (side: String, index: Int)? {
         guard case .chip = dragMode else { return nil }
-        let (chipRects, dockRect, _, _) = geometry()
+        let (chipRects, dockRect, _) = geometry()
         let side: String = point.x < dockRect.midX ? "left" : "right"
         let zone = chipRects.filter { $0.side == side }
         var index = 0
-        for chipRect in zone {
-            if point.x > chipRect.rect.midX { index += 1 }
+        for chipRect in zone where point.x > chipRect.rect.midX {
+            index += 1
         }
         return (side, index)
     }
@@ -1085,30 +1446,8 @@ private final class TouchBarLayoutStripView: NSView {
         } else {
             rightKeys.insert(key, at: min(drop.index, rightKeys.count))
         }
-
         Settings.saveWidgetOrder(leftKeys + rightKeys)
-        Settings.setWidgetSide(drop.side == "left" ? "left" : "right", for: key)
+        Settings.setWidgetSide(drop.side, for: key)
         onLayoutCommitted?()
-    }
-
-    private func update(from event: NSEvent, commit: Bool) {
-        let point = convert(event.locationInWindow, from: nil)
-        let total = max(contentWidth, 1)
-        let minWidget = CGFloat(Settings.quotaWidgetWidthRange.lowerBound)
-        let maxWidget = CGFloat(min(
-            Settings.quotaWidgetWidthRange.upperBound,
-            Settings.touchBarContentWidth - Settings.dockMinWidth
-        ))
-
-        var nextWidget = total * (point.x / max(bounds.width, 1))
-        nextWidget = min(max(nextWidget, minWidget), maxWidget)
-
-        widgetWidth = nextWidget
-        needsDisplay = true
-        if commit {
-            onWidgetWidthCommitted?(widgetWidth)
-        } else {
-            onWidgetWidthChanged?(widgetWidth)
-        }
     }
 }

@@ -91,8 +91,10 @@ final class DockBarController: NSObject, NSTouchBarDelegate {
     private var actionWindows: [DockAppMenu.WindowItem] = []
     private lazy var widgetHost: WidgetHost = {
         let host = WidgetHost(widgets: [
-            QuotaBoardWidget(),
-            NowPlayingWidget()
+            ClockWidget(),
+            SystemMonitorWidget(),
+            NowPlayingWidget(),
+            QuickActionsWidget()
         ])
         host.onStripNeedsUpdate = { [weak self] in
             guard let self, self.isStarted, Settings.enabled, self.mode == .dock else { return }
@@ -159,6 +161,13 @@ final class DockBarController: NSObject, NSTouchBarDelegate {
 
     func reloadWidgets() {
         widgetHost.reloadSettings()
+        applyAppearances()
+        applyDockViewport(contentWidth: measuredDockContentWidth())
+    }
+
+    func applyThemeFromSettings() {
+        widgetHost.applyLayout()
+        applyAppearances()
     }
 
     /// 注册的 widget key（供设置面板构建排序 UI）。
@@ -435,7 +444,9 @@ final class DockBarController: NSObject, NSTouchBarDelegate {
     }
 
     func reloadLayout() {
+        Settings.invalidateMeasuredContentWidth()
         syncTrayItem()
+        widgetHost.applyLayout()
         let contentWidth = max(stackView.fittingSize.width, tileWidth)
         applyDockViewport(contentWidth: contentWidth)
         // placement / tray 变化才需要 dismiss；纯宽度走 applyWidthsFromSettings
@@ -658,7 +669,7 @@ final class DockBarController: NSObject, NSTouchBarDelegate {
             "\(Int(b.frame.width))x\(Int(b.frame.height))/img=\(b.image != nil)"
         }.joined(separator: ",")
         DebugLog.write(
-            "viewport spacing=\(Settings.dockIconSpacing) dock=\(Settings.dockViewportWidth) widget=\(Settings.quotaWidgetWidth) view=\(Int(viewport)) content=\(Int(docWidth)) scrollable=\(docWidth > viewport + 0.5) items=\(tiles.count) buttons=\(buttons.count) sample=[\(sample)] intrinsic=\(Int(dockViewport.intrinsicContentSize.width))"
+            "viewport spacing=\(Settings.dockIconSpacing) dock=\(Settings.dockViewportWidth) widgets=\(Settings.totalEnabledWidgetsWidth) view=\(Int(viewport)) content=\(Int(docWidth)) scrollable=\(docWidth > viewport + 0.5) items=\(tiles.count) buttons=\(buttons.count) sample=[\(sample)] intrinsic=\(Int(dockViewport.intrinsicContentSize.width))"
         )
     }
 
@@ -871,7 +882,7 @@ final class DockBarController: NSObject, NSTouchBarDelegate {
         }
         let inWindow = dockViewport.window != nil
         DebugLog.write(
-            "debugDock inWindow=\(inWindow) visible=\(touchBar.isVisible) containerHidden=\(containerHidden) sum=\(Settings.quotaWidgetWidth + Settings.dockViewportWidth)/\(Settings.touchBarContentWidth) viewport=\(dockViewport.frame.size) buttons=\(buttons.count) sample=\(sample) chain=\(chain.joined(separator: " -> "))"
+            "debugDock inWindow=\(inWindow) visible=\(touchBar.isVisible) containerHidden=\(containerHidden) sum=\(Settings.totalEnabledWidgetsWidth + Settings.dockViewportWidth)/\(Settings.touchBarContentWidth) viewport=\(dockViewport.frame.size) buttons=\(buttons.count) sample=\(sample) chain=\(chain.joined(separator: " -> "))"
         )
     }
 
@@ -952,9 +963,9 @@ final class DockBarController: NSObject, NSTouchBarDelegate {
         }
 
         button.wantsLayer = true
-        button.layer?.cornerRadius = 6
+        button.layer?.cornerRadius = Settings.touchBarTheme.keycapCornerRadius
         button.layer?.backgroundColor = displayTile.isFrontmost
-            ? NSColor.darkGray.cgColor
+            ? Settings.touchBarTheme.activeDockTileBackground.cgColor
             : NSColor.clear.cgColor
         applyBadge(to: button, label: displayTile.badgeLabel)
         button.toolTip = displayTile.displayName
