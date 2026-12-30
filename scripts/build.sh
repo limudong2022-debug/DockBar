@@ -56,13 +56,46 @@ rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 
 HOST_ARCH="$(uname -m)"
+HAS_XCTEST=false
+if xcrun --find xctest >/dev/null 2>&1; then
+    HAS_XCTEST=true
+fi
+
+compile_with_swiftc() {
+    local arch="$1"
+    local out_bin="$2"
+    local sdk
+    sdk="$(xcrun --show-sdk-path)"
+    echo "Compiling $APP_NAME ($arch) directly with swiftc (no Xcode/xctest required)..."
+    swiftc -O -module-name "$APP_NAME" \
+        -sdk "$sdk" \
+        -target "${arch}-apple-macos13.0" \
+        Sources/DockBar/*.swift \
+        -framework AppKit \
+        -framework ApplicationServices \
+        -framework CoreGraphics \
+        -framework IOKit \
+        -framework CoreAudio \
+        -framework AudioToolbox \
+        -o "$out_bin"
+}
+
 if [[ "$TARGET_ARCH" == "universal" ]]; then
     echo "Building $APP_NAME (Universal: arm64 + x86_64)..."
-    swift build -c release --arch arm64
-    swift build -c release --arch x86_64
-    ARM_BIN="$(swift build -c release --arch arm64 --show-bin-path)/$APP_NAME"
-    X86_BIN="$(swift build -c release --arch x86_64 --show-bin-path)/$APP_NAME"
-    lipo -create "$ARM_BIN" "$X86_BIN" -output "$APP/Contents/MacOS/$APP_NAME"
+    if [[ "$HAS_XCTEST" == true ]]; then
+        swift build -c release --arch arm64
+        swift build -c release --arch x86_64
+        ARM_BIN="$(swift build -c release --arch arm64 --show-bin-path)/$APP_NAME"
+        X86_BIN="$(swift build -c release --arch x86_64 --show-bin-path)/$APP_NAME"
+        lipo -create "$ARM_BIN" "$X86_BIN" -output "$APP/Contents/MacOS/$APP_NAME"
+    else
+        compile_with_swiftc arm64 "build/${APP_NAME}-arm64"
+        compile_with_swiftc x86_64 "build/${APP_NAME}-x86_64"
+        lipo -create "build/${APP_NAME}-arm64" "build/${APP_NAME}-x86_64" -output "$APP/Contents/MacOS/$APP_NAME"
+        rm -f "build/${APP_NAME}-arm64" "build/${APP_NAME}-x86_64"
+    fi
+elif [[ "$HAS_XCTEST" == false ]]; then
+    compile_with_swiftc "$TARGET_ARCH" "$APP/Contents/MacOS/$APP_NAME"
 elif [[ "$TARGET_ARCH" == "$HOST_ARCH" ]]; then
     echo "Building $APP_NAME (native: $HOST_ARCH)..."
     swift build -c release
