@@ -375,6 +375,7 @@ private final class LightWallView: NSView {
     private var timestamp: Date?
     private var playing = false
     private var timer: Timer?
+    private var timerInterval: TimeInterval = 0
     private var time: CGFloat = 0
     private var streaks: [Streak] = []
 
@@ -385,31 +386,35 @@ private final class LightWallView: NSView {
         self.duration = duration
         self.rate = rate > 0 ? rate : 1.0
         self.timestamp = timestamp
-        let playingChanged = playing != self.playing
         self.playing = playing
-        if playingChanged || (duration > 0 && timer == nil) {
-            syncTimer()
-        }
+        syncTimer()
         needsDisplay = true
     }
 
     private func syncTimer() {
+        // 暂停时降低帧率（10fps），避免空跑 30fps 重绘占满主线程；播放中保持 30fps
         let shouldRun = duration > 0 && window != nil
-        if shouldRun, timer == nil {
-            timer = Timer.scheduledTimer(withTimeInterval: 1.0 / 30, repeats: true) { [weak self] _ in
-                self?.tick()
+        let targetInterval: TimeInterval = playing ? (1.0 / 30) : (1.0 / 10)
+        if shouldRun {
+            if timer == nil || abs(timerInterval - targetInterval) > 0.001 {
+                timer?.invalidate()
+                timerInterval = targetInterval
+                timer = Timer.scheduledTimer(withTimeInterval: targetInterval, repeats: true) { [weak self] _ in
+                    self?.tick()
+                }
+                if let timer {
+                    RunLoop.main.add(timer, forMode: .common)
+                }
             }
-            if let timer {
-                RunLoop.main.add(timer, forMode: .common)
-            }
-        } else if !shouldRun, timer != nil {
+        } else if timer != nil {
             timer?.invalidate()
             timer = nil
+            timerInterval = 0
         }
     }
 
     private func tick() {
-        time += 1.0 / 30
+        time += CGFloat(timerInterval > 0 ? timerInterval : (1.0 / 30))
         needsDisplay = true
     }
 

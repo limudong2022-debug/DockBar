@@ -404,6 +404,12 @@ enum Settings {
         max(dockMinWidth, touchBarContentWidth - totalEnabledWidgetsWidth - layoutSafetyMargin)
     }
 
+    /// 长按二级操作条可视区宽度：操作条独占整条自定义区（不显示左右小部件），
+    /// 直接吃满总宽（仅保留 esc 占位安全余量），不扣除小部件宽度。
+    static var actionsViewportWidth: Int {
+        max(dockMinWidth, touchBarContentWidth - 24)
+    }
+
     // MARK: - Widget 排序与左右位置
 
     static var widgetOrderKeys: [String] {
