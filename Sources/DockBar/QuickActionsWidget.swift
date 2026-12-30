@@ -116,8 +116,8 @@ private final class QuickActionKeyButton: NSView {
     }
 
     private enum Layout {
-        static let height: CGFloat = 28
-        static let iconOnlyWidth: CGFloat = 30
+        static let height: CGFloat = 30
+        static let iconOnlyWidth: CGFloat = 28
     }
 
     init(item: QuickActionItem, showLabel: Bool, theme: TouchBarTheme) {
@@ -126,15 +126,18 @@ private final class QuickActionKeyButton: NSView {
         self.theme = theme
         if showLabel, !item.title.isEmpty {
             let labelWidth = (item.title as NSString).size(
-                withAttributes: [.font: NSFont.systemFont(ofSize: 9.5, weight: .medium)]
+                withAttributes: [.font: NSFont.systemFont(ofSize: 11.5, weight: .medium)]
             ).width
-            self.buttonWidth = max(48, ceil(22 + labelWidth + 8))
+            self.buttonWidth = max(50, ceil(22 + labelWidth + 8))
         } else {
             self.buttonWidth = Layout.iconOnlyWidth
         }
         super.init(frame: NSRect(x: 0, y: 0, width: buttonWidth, height: Layout.height))
         allowedTouchTypes = [.direct]
-        theme.applyKeycapStyle(to: self)
+        // 无框铺满高度，图标直接放大到 15.5pt，更清晰且省空间
+        wantsLayer = true
+        layer?.backgroundColor = NSColor.clear.cgColor
+        layer?.cornerRadius = 5
         translatesAutoresizingMaskIntoConstraints = false
         NSLayoutConstraint.activate([
             widthAnchor.constraint(equalToConstant: buttonWidth),
@@ -151,26 +154,27 @@ private final class QuickActionKeyButton: NSView {
         super.draw(dirtyRect)
         if isPressed {
             theme.highlightBackground.setFill()
-            NSBezierPath(roundedRect: bounds, xRadius: theme.keycapCornerRadius, yRadius: theme.keycapCornerRadius).fill()
+            NSBezierPath(roundedRect: bounds, xRadius: 5, yRadius: 5).fill()
         }
 
-        let symbolColor = isPressed ? NSColor.white : NSColor.white.withAlphaComponent(0.92)
-        let symbol = tintedSymbol(named: item.symbolName, pointSize: 12, color: symbolColor)
-            ?? tintedSymbol(named: "bolt.fill", pointSize: 12, color: symbolColor)
+        let symbolColor = isPressed ? theme.accentColor : NSColor.white.withAlphaComponent(0.95)
+        let ptSize: CGFloat = showLabel ? 13.5 : 15.5
+        let symbol = tintedSymbol(named: item.symbolName, pointSize: ptSize, color: symbolColor)
+            ?? tintedSymbol(named: "bolt.fill", pointSize: ptSize, color: symbolColor)
 
         if showLabel, !item.title.isEmpty {
             if let symbol {
                 let sz = symbol.size
                 symbol.draw(
-                    in: NSRect(x: 6, y: (bounds.height - sz.height) / 2, width: sz.width, height: sz.height),
+                    in: NSRect(x: 4, y: (bounds.height - sz.height) / 2, width: sz.width, height: sz.height),
                     from: .zero,
                     operation: .sourceOver,
                     fraction: 1.0
                 )
             }
             let attrs: [NSAttributedString.Key: Any] = [
-                .font: NSFont.systemFont(ofSize: 9.5, weight: .medium),
-                .foregroundColor: NSColor.white.withAlphaComponent(0.94)
+                .font: NSFont.systemFont(ofSize: 11.5, weight: .medium),
+                .foregroundColor: NSColor.white
             ]
             let tSize = (item.title as NSString).size(withAttributes: attrs)
             (item.title as NSString).draw(

@@ -9,7 +9,9 @@ let package = Package(
             name: "DockBar",
             path: "Sources/DockBar",
             linkerSettings: [
-                .linkedFramework("IOKit")
+                .linkedFramework("IOKit"),
+                .linkedFramework("CoreAudio"),
+                .linkedFramework("AudioToolbox")
             ]
         )
     ]

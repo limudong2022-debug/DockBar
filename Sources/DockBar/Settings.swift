@@ -14,12 +14,14 @@ enum SettingsKey {
     static let showSystemMonitorWidget = "showSystemMonitorWidget"
     static let showNowPlaying = "showNowPlaying"
     static let showQuickActionsWidget = "showQuickActionsWidget"
+    static let showSystemControlsWidget = "showSystemControlsWidget"
 
     // 宽度
     static let clockWidgetWidth = "clockWidgetWidth"
     static let systemMonitorWidgetWidth = "systemMonitorWidgetWidth"
     static let nowPlayingWidgetWidth = "nowPlayingWidgetWidth"
     static let quickActionsWidgetWidth = "quickActionsWidgetWidth"
+    static let systemControlsWidgetWidth = "systemControlsWidgetWidth"
 
     // 时钟配置
     static let clockUse24Hour = "clockUse24Hour"
@@ -52,21 +54,23 @@ enum Settings {
     static let dockIconPointSize: CGFloat = 24
     static let dockIconSpacingRange = 0 ... 12
 
-    static let clockWidgetWidthRange = 64 ... 160
-    static let systemMonitorWidgetWidthRange = 76 ... 240
-    static let nowPlayingWidgetWidthRange = 110 ... 300
-    static let quickActionsWidgetWidthRange = 56 ... 280
+    static let clockWidgetWidthRange = 58 ... 140
+    static let systemMonitorWidgetWidthRange = 72 ... 220
+    static let nowPlayingWidgetWidthRange = 80 ... 240
+    static let quickActionsWidgetWidthRange = 56 ... 260
+    static let systemControlsWidgetWidthRange = 78 ... 150
 
-    static let clockWidgetDefaultWidth = 86
-    static let systemMonitorWidgetDefaultWidth = 118
-    static let nowPlayingWidgetDefaultWidth = 144
-    static let quickActionsWidgetDefaultWidth = 114
+    static let clockWidgetDefaultWidth = 74
+    static let systemMonitorWidgetDefaultWidth = 108
+    static let nowPlayingWidgetDefaultWidth = 106
+    static let quickActionsWidgetDefaultWidth = 104
+    static let systemControlsWidgetDefaultWidth = 98
 
     /// Dock 吃满剩余宽度时的下限，避免被组件挤没
     static let dockMinWidth = 160
 
     /// 所有支持注册的内置 widget key（默认顺序）
-    static let allWidgetKeys = ["clock", "sysmon", "nowplaying", "actions"]
+    static let allWidgetKeys = ["clock", "sysmon", "nowplaying", "actions", "controls"]
 
     /// present 后实测的 App 区总宽；有值时优先于经验常量。
     private static var measuredContentWidth: Int?
@@ -77,18 +81,21 @@ enum Settings {
             SettingsKey.showPinned: true,
             SettingsKey.hideFinder: true,
             SettingsKey.showTrash: true,
-            SettingsKey.showControlStrip: true,
+            // 默认隐藏宽大的原生 Control Strip，改用最右侧紧凑内置系统控制（亮度/音量/静音）释放更多空间
+            SettingsKey.showControlStrip: false,
             SettingsKey.touchBarTheme: TouchBarTheme.graphite.rawValue,
 
             SettingsKey.showClockWidget: true,
             SettingsKey.showSystemMonitorWidget: true,
             SettingsKey.showNowPlaying: true,
             SettingsKey.showQuickActionsWidget: true,
+            SettingsKey.showSystemControlsWidget: true,
 
             SettingsKey.clockWidgetWidth: clockWidgetDefaultWidth,
             SettingsKey.systemMonitorWidgetWidth: systemMonitorWidgetDefaultWidth,
             SettingsKey.nowPlayingWidgetWidth: nowPlayingWidgetDefaultWidth,
             SettingsKey.quickActionsWidgetWidth: quickActionsWidgetDefaultWidth,
+            SettingsKey.systemControlsWidgetWidth: systemControlsWidgetDefaultWidth,
 
             SettingsKey.clockUse24Hour: true,
             SettingsKey.clockShowSeconds: false,
@@ -103,18 +110,15 @@ enum Settings {
             SettingsKey.quickActionsShowLabels: false
         ])
         migrateFromLegacyDefaultsIfNeeded()
-        // 撤销此前为排黑屏而强制关掉控制条的一次性标记，恢复默认显示
-        if defaults.bool(forKey: "didResetControlStripForVisibility") {
-            defaults.set(true, forKey: SettingsKey.showControlStrip)
-            defaults.removeObject(forKey: "didResetControlStripForVisibility")
-        }
-        // 首次安装默认把快捷操作放到 Dock 右侧（系统控制条前），信息类放左侧
+        migrateToCompactFullWidthV5IfNeeded()
+
         if defaults.dictionary(forKey: SettingsKey.widgetSides) == nil {
             defaults.set([
                 "clock": "left",
                 "sysmon": "left",
                 "nowplaying": "left",
-                "actions": "right"
+                "actions": "right",
+                "controls": "right"
             ], forKey: SettingsKey.widgetSides)
         }
     }
@@ -132,6 +136,34 @@ enum Settings {
         DebugLog.write("Settings.migratedFromTouchBar keys=\(legacy.count)")
     }
 
+    /// 升级到 v0.5.0 时一次性切换默认体验：关闭原生控制条、开启内置亮度/音量/静音并收窄音乐栏宽。
+    private static func migrateToCompactFullWidthV5IfNeeded() {
+        let flag = "didMigrateToCompactFullWidthV5"
+        guard !defaults.bool(forKey: flag) else { return }
+        defer { defaults.set(true, forKey: flag) }
+
+        defaults.set(false, forKey: SettingsKey.showControlStrip)
+        defaults.set(true, forKey: SettingsKey.showSystemControlsWidget)
+        defaults.set(clockWidgetDefaultWidth, forKey: SettingsKey.clockWidgetWidth)
+        defaults.set(systemMonitorWidgetDefaultWidth, forKey: SettingsKey.systemMonitorWidgetWidth)
+        defaults.set(nowPlayingWidgetDefaultWidth, forKey: SettingsKey.nowPlayingWidgetWidth)
+        defaults.set(quickActionsWidgetDefaultWidth, forKey: SettingsKey.quickActionsWidgetWidth)
+        defaults.set(systemControlsWidgetDefaultWidth, forKey: SettingsKey.systemControlsWidgetWidth)
+
+        var sides = (defaults.dictionary(forKey: SettingsKey.widgetSides) as? [String: String]) ?? [:]
+        sides["actions"] = sides["actions"] ?? "right"
+        sides["controls"] = "right"
+        defaults.set(sides, forKey: SettingsKey.widgetSides)
+
+        var order = defaults.stringArray(forKey: SettingsKey.widgetOrderKeys) ?? []
+        if !order.isEmpty && !order.contains("controls") {
+            order.append("controls")
+            defaults.set(order, forKey: SettingsKey.widgetOrderKeys)
+        }
+        invalidateMeasuredContentWidth()
+        DebugLog.write("Settings.migratedToCompactFullWidthV5")
+    }
+
     // MARK: - 通用 Dock 设置
 
     static var enabled: Bool {
@@ -139,7 +171,6 @@ enum Settings {
         set { defaults.set(newValue, forKey: SettingsKey.enabled) }
     }
 
-    /// true = 显示 Dock 固定 App；false = 只显示正在运行的 App
     static var showPinned: Bool {
         get { defaults.bool(forKey: SettingsKey.showPinned) }
         set { defaults.set(newValue, forKey: SettingsKey.showPinned) }
@@ -155,13 +186,12 @@ enum Settings {
         set { defaults.set(newValue, forKey: SettingsKey.showTrash) }
     }
 
-    /// true = 右侧保留系统 Control Strip（音量等）；false = 占满整条
+    /// true = 右侧保留系统原生 Control Strip；false = 隐藏原生控制条，由 DockBar 占满整条
     static var showControlStrip: Bool {
         get { defaults.bool(forKey: SettingsKey.showControlStrip) }
         set { defaults.set(newValue, forKey: SettingsKey.showControlStrip) }
     }
 
-    /// 统一键帽主题
     static var touchBarTheme: TouchBarTheme {
         get {
             guard let raw = defaults.string(forKey: SettingsKey.touchBarTheme),
@@ -196,12 +226,18 @@ enum Settings {
         set { defaults.set(newValue, forKey: SettingsKey.showQuickActionsWidget) }
     }
 
+    static var showSystemControlsWidget: Bool {
+        get { defaults.bool(forKey: SettingsKey.showSystemControlsWidget) }
+        set { defaults.set(newValue, forKey: SettingsKey.showSystemControlsWidget) }
+    }
+
     static func isWidgetEnabled(_ key: String) -> Bool {
         switch key {
         case "clock": return showClockWidget
         case "sysmon": return showSystemMonitorWidget
         case "nowplaying": return showNowPlaying
         case "actions": return showQuickActionsWidget
+        case "controls": return showSystemControlsWidget
         default: return false
         }
     }
@@ -291,13 +327,19 @@ enum Settings {
         set { defaults.set(quickActionsWidgetWidthRange.clamp(newValue), forKey: SettingsKey.quickActionsWidgetWidth) }
     }
 
+    static var systemControlsWidgetWidth: Int {
+        get { readWidth(key: SettingsKey.systemControlsWidgetWidth, defaultValue: systemControlsWidgetDefaultWidth, range: systemControlsWidgetWidthRange) }
+        set { defaults.set(systemControlsWidgetWidthRange.clamp(newValue), forKey: SettingsKey.systemControlsWidgetWidth) }
+    }
+
     static func widgetWidth(for key: String) -> Int {
         switch key {
         case "clock": return clockWidgetWidth
         case "sysmon": return systemMonitorWidgetWidth
         case "nowplaying": return nowPlayingWidgetWidth
         case "actions": return quickActionsWidgetWidth
-        default: return 100
+        case "controls": return systemControlsWidgetWidth
+        default: return 96
         }
     }
 
@@ -307,19 +349,17 @@ enum Settings {
         case "sysmon": return systemMonitorWidgetWidthRange
         case "nowplaying": return nowPlayingWidgetWidthRange
         case "actions": return quickActionsWidgetWidthRange
-        default: return 60 ... 260
+        case "controls": return systemControlsWidgetWidthRange
+        default: return 60 ... 240
         }
     }
 
     static func setWidgetWidth(_ width: Int, for key: String) {
         let range = widgetWidthRange(for: key)
-        // 动态限制：所有已启用组件总宽不能把 Dock 挤破 dockMinWidth
         let otherWidth = allWidgetKeys
             .filter { $0 != key && isWidgetEnabled($0) }
             .reduce(0) { $0 + widgetWidth(for: $1) }
-        let enabledCount = allWidgetKeys.filter { isWidgetEnabled($0) }.count
-        let safetyMargin = 20 + max(0, enabledCount) * 8
-        let dynamicMax = max(range.lowerBound, touchBarContentWidth - dockMinWidth - otherWidth - safetyMargin)
+        let dynamicMax = max(range.lowerBound, touchBarContentWidth - dockMinWidth - otherWidth - layoutSafetyMargin)
         let clamped = min(max(width, range.lowerBound), min(range.upperBound, dynamicMax))
 
         switch key {
@@ -327,6 +367,7 @@ enum Settings {
         case "sysmon": systemMonitorWidgetWidth = clamped
         case "nowplaying": nowPlayingWidgetWidth = clamped
         case "actions": quickActionsWidgetWidth = clamped
+        case "controls": systemControlsWidgetWidth = clamped
         default: break
         }
     }
@@ -336,7 +377,6 @@ enum Settings {
         return range.clamp(value == 0 ? defaultValue : value)
     }
 
-    /// 自定义区域总宽（小部件 + Dock）。优先用实测；否则用经验值顶满到 Control Strip 前的 `<`。
     static var touchBarContentWidth: Int {
         if let measuredContentWidth {
             return measuredContentWidth
@@ -345,7 +385,7 @@ enum Settings {
             measuredContentWidth = saved
             return saved
         }
-        return showControlStrip ? 820 : 1085
+        return showControlStrip ? 820 : 1004
     }
 
     static func updateMeasuredContentWidth(_ width: Int) {
@@ -356,13 +396,11 @@ enum Settings {
         DebugLog.write("Settings.measuredContentWidth=\(clamped) persisted")
     }
 
-    /// 切换系统控制条开关时清掉旧实测缓存，避免按宽屏缓存值布局导致右侧被系统隐藏。
     static func invalidateMeasuredContentWidth() {
         measuredContentWidth = nil
         defaults.removeObject(forKey: "measuredContentWidth")
     }
 
-    /// Dock 图标间距（pt）
     static var dockIconSpacing: Int {
         get {
             if defaults.object(forKey: SettingsKey.dockIconSpacing) == nil {
@@ -379,11 +417,9 @@ enum Settings {
 
     private static var layoutSafetyMargin: Int {
         let enabledCount = allWidgetKeys.filter { isWidgetEnabled($0) }.count
-        return 20 + max(0, enabledCount) * 8
+        return 18 + max(0, enabledCount) * 8
     }
 
-    /// 若已启用组件总宽超过「可用总宽 − Dock 下限 − 安全余量」（例如 2016–2019 窄屏或重新打开控制条），
-    /// 按比例自动收敛各组件运行时有效宽度，保证最右侧组件与 Dock 永不被系统 hidden（黑屏）。
     static func effectiveWidgetWidth(for key: String) -> Int {
         let raw = widgetWidth(for: key)
         guard isWidgetEnabled(key) else { return raw }
@@ -394,20 +430,17 @@ enum Settings {
         return max(48, scaled)
     }
 
-    /// 当前所有已启用小部件运行时有效宽度之和
     static var totalEnabledWidgetsWidth: Int {
         allWidgetKeys.filter { isWidgetEnabled($0) }.reduce(0) { $0 + effectiveWidgetWidth(for: $1) }
     }
 
-    /// Dock 可视区宽度：吃满「总宽 − 所有启用小部件有效宽 − 项间距安全余量」，避免右侧 item 被系统 hidden（黑屏）。
     static var dockViewportWidth: Int {
         max(dockMinWidth, touchBarContentWidth - totalEnabledWidgetsWidth - layoutSafetyMargin)
     }
 
-    /// 长按二级操作条可视区宽度：操作条独占整条自定义区（不显示左右小部件），
-    /// 直接吃满总宽（仅保留 esc 占位安全余量），不扣除小部件宽度。
+    /// 长按二级操作条 / 亮度音量滑块条可视区宽度：独占整条自定义区。
     static var actionsViewportWidth: Int {
-        max(dockMinWidth, touchBarContentWidth - 24)
+        max(dockMinWidth, touchBarContentWidth - 20)
     }
 
     // MARK: - Widget 排序与左右位置
@@ -417,10 +450,10 @@ enum Settings {
         set { defaults.set(newValue, forKey: SettingsKey.widgetOrderKeys) }
     }
 
-    /// 组件位置："left"（Dock 左侧）/ "right"（Dock 右侧、系统控制条前）。
     static func widgetSide(for key: String) -> String {
         let sides = defaults.dictionary(forKey: SettingsKey.widgetSides) as? [String: String]
-        return sides?[key] ?? (key == "actions" ? "right" : "left")
+        if let saved = sides?[key] { return saved }
+        return (key == "actions" || key == "controls") ? "right" : "left"
     }
 
     static func setWidgetSide(_ side: String, for key: String) {
