@@ -1,0 +1,41 @@
+name: Publish DMG Artifact to Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: 'Completed workflow run ID containing DockBar-Universal-DMG'
+        required: true
+        type: string
+      tag:
+        description: 'Release tag name (e.g. v0.4.0)'
+        required: true
+        default: 'v0.4.0'
+        type: string
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - name: Download built DMG artifact and create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ inputs.run_id }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          mkdir -p /tmp/release-dmg
+          gh run download "$RUN_ID" -R "${{ github.repository }}" -n DockBar-Universal-DMG -D /tmp/release-dmg
+          ls -lh /tmp/release-dmg
+          DMG="$(ls /tmp/release-dmg/*.dmg | head -n 1)"
+          gh release delete "$TAG" -R "${{ github.repository }}" --yes 2>/dev/null || true
+          gh release create "$TAG" "$DMG" \
+            -R "${{ github.repository }}" \
+            --target mster \
+            --title "DockBar $TAG (Intel & Apple Silicon Universal)" \
+            --notes "个性化升级版 DockBar（同时支持 Intel x86_64 与 Apple Silicon arm64，内置 Universal MediaRemoteAdapter.framework）：
+          - 新增时钟与日期、系统监控（CPU/内存/网速/电池）、自定义快捷操作栏
+          - 升级音乐组件（短按播放/暂停、左/右滑切歌、长按跳回播放器、可选 ⏮/⏭ 按钮、Intel 全通道兼容）
+          - 移除 Magpie 额度模块，新增 4 套统一键帽主题与全组件拖拽调宽画布"
