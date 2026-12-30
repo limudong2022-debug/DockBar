@@ -1,10 +1,10 @@
 import AppKit
+import Darwin
 
-/// 系统级「正在播放」数据源。
-/// macOS 15.4+ 的 mediaremoted 校验调用方权限，第三方 App 进程内直接读 MediaRemote 拿不到数据；
-/// 这里复用 vendored 的 ungive/mediaremote-adapter（BSD-3，见 Resources/NowPlaying/UPSTREAM.txt）：
-/// 由 Apple 平台二进制 /usr/bin/perl 加载 MediaRemoteAdapter.framework，以 JSON 行流式输出播放信息。
-/// 通道失效（系统更新封堵等）时静默降级为「无播放」，不影响其它功能。
+/// 系统级「正在播放」数据源（支持 Apple Silicon 与 Intel 双架构）。
+/// 1. 优先：vendored 的 ungive/mediaremote-adapter（检查 framework 是否含当前 CPU 架构切片，避免 x86_64 反复崩溃重启）。
+/// 2. 自动回退 A：进程内直连 MediaRemote.framework（macOS 13–15.3 在 Intel 上极稳）。
+/// 3. 自动回退 B：AppleScript 轮询常见桌面播放器（Apple Music / Spotify），兜底 macOS 15.4+ 未重编 adapter 的场景。
 final class NowPlayingStore {
     static let shared = NowPlayingStore()
 
@@ -23,11 +23,19 @@ final class NowPlayingStore {
         var timestamp: Date?
     }
 
+    private enum Backend {
+        case none
+        case adapter
+        case fallback
+    }
+
     var onTrackChanged: ((Track?) -> Void)?
 
     private(set) var track: Track?
 
+    private var backend: Backend = .none
     private var process: Process?
+    private var fallbackTimer: Timer?
     private var shouldRun = false
     private var state: [String: Any] = [:]
     private var lastArtworkData: Data?
@@ -35,15 +43,13 @@ final class NowPlayingStore {
     private var currentSongID: String?
     private var smoothedElapsed = 0.0
     private var lastTrackFingerprint = ""
-    /// 管道读取按块到达，块边界与换行不对齐；先缓冲，按完整行解析
     private var lineBuffer = Data()
     private var restartWorkItem: DispatchWorkItem?
+    private var consecutiveAdapterFailures = 0
 
-    // MARK: - 资源路径
+    // MARK: - 资源路径与架构探测
 
-    /// App 内路径：Contents/Resources/NowPlaying/{pl, framework}
-    /// 开发态回退到仓库 Resources/NowPlaying（swift run 时 Bundle.main 无资源目录）。
-    private static func adapterPaths() -> (script: String, framework: String)? {
+    private static func adapterPaths() -> (script: String, framework: String, binary: String)? {
         let script = "mediaremote-adapter.pl"
         let candidates: [URL?] = [
             Bundle.main.resourceURL?.appendingPathComponent("NowPlaying"),
@@ -54,15 +60,73 @@ final class NowPlayingStore {
         for base in candidates.compactMap({ $0 }) {
             let pl = URL(fileURLWithPath: base.path).appendingPathComponent(script).path
             let fw = URL(fileURLWithPath: base.path).appendingPathComponent("MediaRemoteAdapter.framework").path
+            let bin = fw + "/MediaRemoteAdapter"
             if FileManager.default.fileExists(atPath: pl),
-               FileManager.default.fileExists(atPath: fw + "/MediaRemoteAdapter") {
-                return (pl, fw)
+               FileManager.default.fileExists(atPath: bin) {
+                return (pl, fw, bin)
             }
         }
         return nil
     }
 
-    static var isAvailable: Bool { adapterPaths() != nil }
+    /// 检查 Mach-O / Universal 二进制是否包含当前 CPU 架构切片（x86_64 或 arm64）。
+    private static func binarySupportsCurrentArch(at path: String) -> Bool {
+        guard let handle = FileHandle(forReadingAtPath: path) else { return false }
+        defer { try? handle.close() }
+        guard let header = try? handle.read(upToCount: 4096), header.count >= 8 else { return false }
+
+        #if arch(x86_64)
+        let targetCPUType: UInt32 = 0x01000007 // CPU_TYPE_X86_64
+        #elseif arch(arm64)
+        let targetCPUType: UInt32 = 0x0100000C // CPU_TYPE_ARM64
+        #else
+        let targetCPUType: UInt32 = 0
+        #endif
+
+        func readU32LE(_ offset: Int) -> UInt32 {
+            header.withUnsafeBytes { raw in
+                raw.loadUnaligned(fromByteOffset: offset, as: UInt32.self).littleEndian
+            }
+        }
+        func readU32BE(_ offset: Int) -> UInt32 {
+            header.withUnsafeBytes { raw in
+                raw.loadUnaligned(fromByteOffset: offset, as: UInt32.self).bigEndian
+            }
+        }
+
+        let magicLE = readU32LE(0)
+        if magicLE == 0xFEEDFACF { // MH_MAGIC_64
+            return readU32LE(4) == targetCPUType
+        }
+
+        let magicBE = readU32BE(0)
+        if magicBE == 0xCAFEBABE { // FAT_MAGIC (32-bit arch entries, 20 bytes each)
+            let count = Int(readU32BE(4))
+            for i in 0 ..< min(count, 16) {
+                let off = 8 + i * 20
+                guard off + 4 <= header.count else { break }
+                if readU32BE(off) == targetCPUType { return true }
+            }
+            return false
+        }
+        if magicBE == 0xCAFEBABF { // FAT_MAGIC_64 (32 bytes each)
+            let count = Int(readU32BE(4))
+            for i in 0 ..< min(count, 16) {
+                let off = 8 + i * 32
+                guard off + 4 <= header.count else { break }
+                if readU32BE(off) == targetCPUType { return true }
+            }
+            return false
+        }
+        return false
+    }
+
+    static var isAdapterCompatible: Bool {
+        guard let paths = adapterPaths() else { return false }
+        return binarySupportsCurrentArch(at: paths.binary)
+    }
+
+    static var isAvailable: Bool { true }
 
     private static let iso8601: ISO8601DateFormatter = {
         let formatter = ISO8601DateFormatter()
@@ -73,20 +137,28 @@ final class NowPlayingStore {
     // MARK: - 生命周期
 
     func start() {
-        guard Self.isAvailable else {
-            DebugLog.write("nowPlaying.start skipped: adapter resources missing")
-            return
-        }
         guard !shouldRun else { return }
         shouldRun = true
-        spawnStream()
+        consecutiveAdapterFailures = 0
+
+        if Self.isAdapterCompatible {
+            backend = .adapter
+            spawnStream()
+        } else {
+            DebugLog.write("nowPlaying.start adapter arch mismatch or missing; using native/AppleScript fallback")
+            startFallbackPolling()
+        }
     }
 
     func stop() {
         shouldRun = false
+        backend = .none
         restartWorkItem?.cancel()
+        restartWorkItem = nil
         process?.terminate()
         process = nil
+        fallbackTimer?.invalidate()
+        fallbackTimer = nil
         state = [:]
         lastArtworkData = nil
         currentSongID = nil
@@ -99,34 +171,89 @@ final class NowPlayingStore {
         }
     }
 
-    // MARK: - 播放控制
+    // MARK: - 播放控制与跳回播放器
 
-    /// supportedCommands 里按名字找命令 id 发送（TogglePlayPause / NextTrack / PreviousTrack…）。
+    /// 支持 TogglePlayPause / NextTrack / PreviousTrack
     func sendCommand(named name: String) {
-        guard let id = track?.supportedCommands.first(where: { $0.value == name })?.key else {
-            DebugLog.write("nowPlaying.send missing command: \(name)")
+        if backend == .adapter, let paths = Self.adapterPaths() {
+            let cmdID = track?.supportedCommands.first(where: { $0.value == name })?.key
+                ?? Self.defaultMediaRemoteCommandID(for: name)
+            if let cmdID {
+                let p = Process()
+                p.executableURL = URL(fileURLWithPath: "/usr/bin/perl")
+                p.arguments = [paths.script, paths.framework, "send", String(cmdID)]
+                p.standardOutput = FileHandle.nullDevice
+                p.standardError = FileHandle.nullDevice
+                try? p.run()
+                DispatchQueue.global().async {
+                    p.waitUntilExit()
+                    if p.terminationStatus != 0 {
+                        DebugLog.write("nowPlaying.send \(name) failed: exit=\(p.terminationStatus)")
+                    }
+                }
+                return
+            }
+        }
+
+        // 回退控制：优先尝试直连 MediaRemote.framework，再兜底 AppleScript
+        if let cmdID = Self.defaultMediaRemoteCommandID(for: name),
+           DirectMediaRemote.sendCommand(UInt32(cmdID)) {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+                self?.pollFallbackNow()
+            }
             return
         }
-        guard let paths = Self.adapterPaths() else { return }
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: "/usr/bin/perl")
-        p.arguments = [paths.script, paths.framework, "send", String(id)]
-        p.standardOutput = FileHandle.nullDevice
-        p.standardError = FileHandle.nullDevice
-        try? p.run()
-        DispatchQueue.global().async {
-            p.waitUntilExit()
-            if p.terminationStatus != 0 {
-                DebugLog.write("nowPlaying.send \(name) failed: exit=\(p.terminationStatus)")
+        sendAppleScriptCommand(named: name)
+    }
+
+    /// 长按音乐组件时跳回当前播放器 App
+    func openPlayerApp() {
+        let bundleID = track?.bundleIdentifier ?? ""
+        if !bundleID.isEmpty,
+           let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) {
+            let config = NSWorkspace.OpenConfiguration()
+            config.activates = true
+            NSWorkspace.shared.openApplication(at: url, configuration: config, completionHandler: nil)
+            return
+        }
+        // 未获取到 bundleID 时优先尝试激活已运行的音乐类播放器
+        let knownPlayers = [
+            "com.spotify.client",
+            "com.netease.163music",
+            "com.tencent.QQMusicMac",
+            "com.apple.Music"
+        ]
+        for bid in knownPlayers {
+            if let running = NSRunningApplication.runningApplications(withBundleIdentifier: bid).first {
+                running.activate(options: [.activateIgnoringOtherApps])
+                return
             }
+        }
+        if let musicURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.apple.Music") {
+            let config = NSWorkspace.OpenConfiguration()
+            config.activates = true
+            NSWorkspace.shared.openApplication(at: musicURL, configuration: config, completionHandler: nil)
         }
     }
 
-    // MARK: - stream 进程
+    private static func defaultMediaRemoteCommandID(for name: String) -> Int? {
+        switch name {
+        case "Play": return 0
+        case "Pause": return 1
+        case "TogglePlayPause": return 2
+        case "Stop": return 3
+        case "NextTrack": return 4
+        case "PreviousTrack": return 5
+        default: return nil
+        }
+    }
+
+    // MARK: - Adapter Stream 进程
 
     private func spawnStream() {
-        guard shouldRun, let paths = Self.adapterPaths() else { return }
+        guard shouldRun, backend == .adapter, let paths = Self.adapterPaths() else { return }
 
+        let startedAt = Date()
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/usr/bin/perl")
         p.arguments = [paths.script, paths.framework, "stream", "--debounce=200"]
@@ -135,20 +262,35 @@ final class NowPlayingStore {
         p.standardOutput = pipe
         p.standardError = FileHandle.nullDevice
 
-        p.terminationHandler = { [weak self] _ in
-            guard let self, self.shouldRun else { return }
-            DebugLog.write("nowPlaying.stream exited; restart in 3s")
-            let item = DispatchWorkItem { [weak self] in
-                self?.spawnStream()
+        p.terminationHandler = { [weak self] proc in
+            DispatchQueue.main.async {
+                guard let self, self.shouldRun, self.backend == .adapter else { return }
+                let runtime = Date().timeIntervalSince(startedAt)
+                if runtime < 2.0 || proc.terminationStatus != 0 {
+                    self.consecutiveAdapterFailures += 1
+                } else {
+                    self.consecutiveAdapterFailures = 0
+                }
+                if self.consecutiveAdapterFailures >= 2 {
+                    DebugLog.write("nowPlaying.stream failed repeatedly (exit=\(proc.terminationStatus)); switching to fallback")
+                    self.process = nil
+                    self.startFallbackPolling()
+                    return
+                }
+                DebugLog.write("nowPlaying.stream exited; restart in 3s")
+                let item = DispatchWorkItem { [weak self] in
+                    self?.spawnStream()
+                }
+                self.restartWorkItem = item
+                DispatchQueue.main.asyncAfter(deadline: .now() + 3, execute: item)
             }
-            self.restartWorkItem = item
-            DispatchQueue.main.asyncAfter(deadline: .now() + 3, execute: item)
         }
 
         do {
             try p.run()
         } catch {
-            DebugLog.write("nowPlaying.stream spawn error: \(error)")
+            DebugLog.write("nowPlaying.stream spawn error: \(error); switching to fallback")
+            startFallbackPolling()
             return
         }
         process = p
@@ -166,11 +308,182 @@ final class NowPlayingStore {
         DebugLog.write("nowPlaying.stream spawned pid=\(p.processIdentifier)")
     }
 
+    // MARK: - Intel / 通用原生回退通道（Direct MediaRemote + AppleScript）
+
+    private func startFallbackPolling() {
+        guard shouldRun else { return }
+        backend = .fallback
+        fallbackTimer?.invalidate()
+        pollFallbackNow()
+        let timer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
+            self?.pollFallbackNow()
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        fallbackTimer = timer
+    }
+
+    private func pollFallbackNow() {
+        guard shouldRun, backend == .fallback else { return }
+        DirectMediaRemote.fetchNowPlaying { [weak self] directTrack in
+            guard let self, self.shouldRun, self.backend == .fallback else { return }
+            if let directTrack, !directTrack.title.isEmpty {
+                self.applyExternalTrack(directTrack)
+                return
+            }
+            // macOS 15.4+ 进程内 MediaRemote 受限时，回退读取正在运行的 Music / Spotify
+            DispatchQueue.global(qos: .utility).async {
+                let scriptTrack = Self.queryAppleScriptTrack()
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.shouldRun, self.backend == .fallback else { return }
+                    self.applyExternalTrack(scriptTrack)
+                }
+            }
+        }
+    }
+
+    private func applyExternalTrack(_ next: Track?) {
+        guard var next, !next.title.isEmpty else {
+            if track != nil {
+                track = nil
+                onTrackChanged?(nil)
+            }
+            return
+        }
+        let songID = "\(next.bundleIdentifier)|\(next.title)|\(next.artist)"
+        if songID == currentSongID {
+            next.elapsedTime = max(next.elapsedTime, smoothedElapsed)
+        } else {
+            currentSongID = songID
+        }
+        smoothedElapsed = max(0, next.elapsedTime)
+        next.elapsedTime = smoothedElapsed
+        track = next
+        onTrackChanged?(next)
+    }
+
+    private func sendAppleScriptCommand(named name: String) {
+        let targetApp: String
+        switch track?.bundleIdentifier {
+        case "com.spotify.client":
+            targetApp = "Spotify"
+        case "com.apple.Music":
+            targetApp = "Music"
+        default:
+            if NSRunningApplication.runningApplications(withBundleIdentifier: "com.spotify.client").first != nil {
+                targetApp = "Spotify"
+            } else if NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.Music").first != nil {
+                targetApp = "Music"
+            } else {
+                return
+            }
+        }
+
+        let verb: String
+        switch name {
+        case "TogglePlayPause": verb = "playpause"
+        case "NextTrack": verb = "next track"
+        case "PreviousTrack": verb = "previous track"
+        default: return
+        }
+
+        DispatchQueue.global(qos: .userInitiated).async {
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+            p.arguments = ["-e", "tell application \"\(targetApp)\" to \(verb)"]
+            p.standardOutput = FileHandle.nullDevice
+            p.standardError = FileHandle.nullDevice
+            try? p.run()
+            p.waitUntilExit()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
+                self?.pollFallbackNow()
+            }
+        }
+    }
+
+    private static func queryAppleScriptTrack() -> Track? {
+        if NSRunningApplication.runningApplications(withBundleIdentifier: "com.spotify.client").first != nil,
+           let track = runPlayerAppleScript(
+               bundleID: "com.spotify.client",
+               script: """
+               tell application "Spotify"
+                   if player state is stopped then return ""
+                   set st to (player state as string)
+                   set t to name of current track
+                   set a to artist of current track
+                   set d to (duration of current track) / 1000
+                   set p to player position
+                   return st & "|||" & t & "|||" & a & "|||" & d & "|||" & p
+               end tell
+               """
+           ) {
+            return track
+        }
+
+        if NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.Music").first != nil,
+           let track = runPlayerAppleScript(
+               bundleID: "com.apple.Music",
+               script: """
+               tell application "Music"
+                   if player state is stopped then return ""
+                   set st to (player state as string)
+                   set t to name of current track
+                   set a to artist of current track
+                   set d to duration of current track
+                   set p to player position
+                   return st & "|||" & t & "|||" & a & "|||" & d & "|||" & p
+               end tell
+               """
+           ) {
+            return track
+        }
+
+        return nil
+    }
+
+    private static func runPlayerAppleScript(bundleID: String, script: String) -> Track? {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+        p.arguments = ["-e", script]
+        let pipe = Pipe()
+        p.standardOutput = pipe
+        p.standardError = FileHandle.nullDevice
+        do {
+            try p.run()
+        } catch {
+            return nil
+        }
+        p.waitUntilExit()
+        guard p.terminationStatus == 0 else { return nil }
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        let out = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !out.isEmpty else { return nil }
+        let parts = out.components(separatedBy: "|||")
+        guard parts.count >= 5 else { return nil }
+        let stateStr = parts[0].lowercased()
+        let title = parts[1]
+        guard !title.isEmpty else { return nil }
+        let artist = parts[2]
+        let duration = Double(parts[3]) ?? 0
+        let elapsed = Double(parts[4]) ?? 0
+        return Track(
+            title: title,
+            artist: artist,
+            album: "",
+            playing: stateStr == "playing",
+            bundleIdentifier: bundleID,
+            supportedCommands: [2: "TogglePlayPause", 4: "NextTrack", 5: "PreviousTrack"],
+            artwork: nil,
+            elapsedTime: elapsed,
+            duration: duration,
+            playbackRate: stateStr == "playing" ? 1.0 : 0.0,
+            timestamp: Date()
+        )
+    }
+
     // MARK: - JSON 解析（diff 模式：payload 增量合并进 state）
 
     private func consume(data: Data) {
         lineBuffer.append(data)
-        // 提取所有完整行；剩余半行留在缓冲区等下一块
         while let range = lineBuffer.range(of: Data([0x0A])) {
             let lineData = lineBuffer.subdata(in: lineBuffer.startIndex..<range.lowerBound)
             lineBuffer.removeSubrange(lineBuffer.startIndex..<range.upperBound)
@@ -201,7 +514,6 @@ final class NowPlayingStore {
     }
 
     private func rebuildTrack() {
-        // 无键 = 当前没有播放器上报（state 已被空 payload 清空）
         guard let rawTitle = state["title"] as? String, !rawTitle.isEmpty else {
             if track != nil {
                 track = nil
@@ -236,9 +548,6 @@ final class NowPlayingStore {
         if playingNow, let timestampDate {
             estimate += Date().timeIntervalSince(timestampDate) * rate
         }
-        // 单调钳制：同一首歌进度只进不退。播放器在 play/pause 切换瞬间常上报
-        // elapsedTime≈0 的异常值（网页播放器尤甚），直接采纳会让光墙跳跃闪动；
-        // 切歌（songID 变化）时正常归零。代价：手动倒退 seek 会被忽略到追上为止。
         if songID == currentSongID {
             estimate = max(estimate, smoothedElapsed)
         } else {
@@ -270,7 +579,6 @@ final class NowPlayingStore {
         onTrackChanged?(next)
     }
 
-    /// artworkData 为 base64 文本；只在变化时解码。
     private func artworkData() -> Data? {
         guard let encoded = state["artworkData"] as? String, !encoded.isEmpty else {
             return lastArtworkData
@@ -280,5 +588,70 @@ final class NowPlayingStore {
             lastArtworkData = data
         }
         return lastArtworkData
+    }
+}
+
+// MARK: - 进程内直连 MediaRemote.framework（Intel / 旧版 macOS 15.3 及以下原生直通）
+
+private enum DirectMediaRemote {
+    private typealias GetInfoFn = @convention(c) (DispatchQueue, @escaping @convention(block) (NSDictionary?) -> Void) -> Void
+    private typealias SendCmdFn = @convention(c) (UInt32, CFDictionary?) -> Bool
+
+    private static let handle = dlopen(
+        "/System/Library/PrivateFrameworks/MediaRemote.framework/MediaRemote",
+        RTLD_LAZY
+    )
+
+    private static let getInfoFn: GetInfoFn? = handle
+        .flatMap { dlsym($0, "MRMediaRemoteGetNowPlayingInfo") }
+        .map { unsafeBitCast($0, to: GetInfoFn.self) }
+
+    private static let sendCmdFn: SendCmdFn? = handle
+        .flatMap { dlsym($0, "MRMediaRemoteSendCommand") }
+        .map { unsafeBitCast($0, to: SendCmdFn.self) }
+
+    static func sendCommand(_ command: UInt32) -> Bool {
+        guard let sendCmdFn else { return false }
+        return sendCmdFn(command, nil)
+    }
+
+    static func fetchNowPlaying(completion: @escaping (NowPlayingStore.Track?) -> Void) {
+        guard let getInfoFn else {
+            completion(nil)
+            return
+        }
+        getInfoFn(.main) { rawInfo in
+            guard let info = rawInfo as? [String: Any],
+                  let title = info["kMRMediaRemoteNowPlayingInfoTitle"] as? String,
+                  !title.isEmpty
+            else {
+                completion(nil)
+                return
+            }
+            let artist = info["kMRMediaRemoteNowPlayingInfoArtist"] as? String ?? ""
+            let album = info["kMRMediaRemoteNowPlayingInfoAlbum"] as? String ?? ""
+            let rate = (info["kMRMediaRemoteNowPlayingInfoPlaybackRate"] as? NSNumber)?.doubleValue ?? 0
+            let duration = (info["kMRMediaRemoteNowPlayingInfoDuration"] as? NSNumber)?.doubleValue ?? 0
+            let elapsed = (info["kMRMediaRemoteNowPlayingInfoElapsedTime"] as? NSNumber)?.doubleValue ?? 0
+            let timestamp = info["kMRMediaRemoteNowPlayingInfoTimestamp"] as? Date
+            var artwork: NSImage?
+            if let data = info["kMRMediaRemoteNowPlayingInfoArtworkData"] as? Data {
+                artwork = NSImage(data: data)
+            }
+            let track = NowPlayingStore.Track(
+                title: title,
+                artist: artist,
+                album: album,
+                playing: rate > 0.01,
+                bundleIdentifier: "",
+                supportedCommands: [2: "TogglePlayPause", 4: "NextTrack", 5: "PreviousTrack"],
+                artwork: artwork,
+                elapsedTime: elapsed,
+                duration: duration,
+                playbackRate: rate > 0 ? rate : 1.0,
+                timestamp: timestamp
+            )
+            completion(track)
+        }
     }
 }

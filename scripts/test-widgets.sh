@@ -1,90 +1,48 @@
 #!/bin/bash
-# 验证额度板按 Magpie 平台全量展示（非 Magpie/Agy 二分）。
+# 验证：启用四大新小部件后，WidgetHost 正常注册并排布在 Dock 两侧。
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
 LOG="build/dockbar-debug.log"
 APP="/Applications/DockBar.app"
 
+echo "== build & install =="
 ./scripts/build.sh
 pkill -x DockBar 2>/dev/null || true
 rm -rf "$APP"
 cp -R build/DockBar.app "$APP"
 
-defaults write com.yanghuanrong.dockbar showQuotaWidgets -bool true
-defaults write com.yanghuanrong.dockbar quotaWidgetWidth -int 220
+defaults write com.yanghuanrong.dockbar showClockWidget -bool true
+defaults write com.yanghuanrong.dockbar showSystemMonitorWidget -bool true
+defaults write com.yanghuanrong.dockbar showNowPlaying -bool true
+defaults write com.yanghuanrong.dockbar showQuickActionsWidget -bool true
 : > "$LOG"
 open "$APP"
-sleep 2
-osascript -e 'tell application "Finder" to activate' >/dev/null 2>&1 || true
-sleep 1.2
+sleep 2.0
 
-# 等网关额度拉取完成（异步，崩溃修复后应有 MagpieQuotaStore.refresh）
-for _ in 1 2 3 4 5 6 7 8; do
-  if grep -q "MagpieQuotaStore.refresh count=[1-9]" "$LOG" 2>/dev/null; then
-    break
-  fi
-  sleep 0.4
-done
-
-/usr/bin/swift -e '
+swift -e '
 import Foundation
 DistributedNotificationCenter.default().postNotificationName(
-  Notification.Name("com.yanghuanrong.dockbar.debug.probe-widgets"),
-  object: nil,
-  userInfo: nil,
-  deliverImmediately: true
+    Notification.Name("com.yanghuanrong.dockbar.debug.probe-widgets"),
+    object: nil, userInfo: nil, deliverImmediately: true
 )
-RunLoop.main.run(until: Date().addingTimeInterval(0.2))
 '
-sleep 1.5
 
-LINE=$(grep "debugWidgets" "$LOG" | tail -1 || true)
-BOARD=$(grep "quotaBoard chips=[1-9]" "$LOG" | tail -1 || true)
-if [[ -z "$BOARD" ]]; then
-  BOARD=$(grep "quotaBoard chips=" "$LOG" | tail -1 || true)
-fi
-echo "widgets: $LINE"
-echo "board:   $BOARD"
+for _ in $(seq 1 20); do
+  if grep -q "debugWidgets " "$LOG" 2>/dev/null; then
+    break
+  fi
+  sleep 0.2
+done
 
-if [[ -z "$LINE" ]]; then
-  echo "FAIL: 无 debugWidgets 日志"
-  exit 1
-fi
+LINE=$(grep "debugWidgets " "$LOG" | tail -1 || true)
+echo "log: $LINE"
 
-if ! echo "$LINE" | grep -q 'widget.quotas'; then
-  echo "FAIL: identifiers 缺少 quotas board"
-  exit 1
-fi
+for key in widget.clock widget.sysmon widget.nowplaying widget.actions; do
+  if ! echo "$LINE" | grep -q "$key"; then
+    echo "FAIL: identifiers 缺少 $key"
+    exit 1
+  fi
+done
 
-if [[ -z "$BOARD" ]]; then
-  echo "FAIL: 无 quotaBoard 刷新日志"
-  exit 1
-fi
-
-CHIPS=$(echo "$BOARD" | grep -oE 'chips=[0-9]+' | head -1 | cut -d= -f2)
-WIDTH=$(echo "$BOARD" | grep -oE 'width=[0-9]+' | head -1 | cut -d= -f2)
-if [[ "${CHIPS:-0}" -lt 2 ]]; then
-  echo "FAIL: 平台 chip 数量过少 chips=$CHIPS（应展示 Magpie 全部额度）"
-  exit 1
-fi
-# 额度板必须窄，避免挤掉 Dock
-if [[ "${WIDTH:-999}" -gt 240 ]]; then
-  echo "FAIL: quota board 过宽 width=$WIDTH（会挤掉 Dock）"
-  exit 1
-fi
-
-# 应带多窗口标签（5h/7d/Wk 等），而不是只有单一百分比
-if ! echo "$BOARD" | grep -qE '5h|7d|Wk|CM'; then
-  echo "FAIL: labels 缺少窗口缩写（5h/7d/Wk）: $BOARD"
-  exit 1
-fi
-
-# 不应再按 magpie/agy 产品二分
-if echo "$LINE" | grep -q 'widget.magpie\|widget.agy'; then
-  echo "FAIL: 仍在使用旧的 magpie/agy 二分 identifiers"
-  exit 1
-fi
-
-echo "PASS: quota board shows $CHIPS chips in width=$WIDTH (dock reserved)"
-exit 0
+echo "PASS: all personalized widgets registered (clock, sysmon, nowplaying, actions)"

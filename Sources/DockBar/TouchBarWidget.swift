@@ -1,9 +1,9 @@
 import AppKit
 
-/// 通用 Touch Bar 小部件协议（Magpie / Agy / 后续其它都实现它）。
+/// 通用 Touch Bar 小部件协议（时钟 / 系统监控 / 音乐播放 / 快捷操作均实现它）。
 protocol TouchBarWidget: AnyObject {
     var id: NSTouchBarItem.Identifier { get }
-    /// 设置里用于排序 / 定位的短 key（如 "quotas"、"nowplaying"）。
+    /// 设置里用于排序 / 定位的短 key（如 "clock"、"sysmon"、"nowplaying"、"actions"）。
     var widgetKey: String { get }
     var isEnabled: Bool { get }
     func start()

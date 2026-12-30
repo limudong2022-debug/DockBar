@@ -1,9 +1,10 @@
 import AppKit
 
-/// Touch Bar 音乐组件（④ 布局）：封面 + 「歌名 · 歌手」单行跑马灯，点击切换播放。
-/// 进度为「光墙」：光柱被进度头部点亮后驻留，铺满整个键帽背景。
-/// 数据来自 NowPlayingStore（mediaremote-adapter），系统任意播放器均可检测。
-/// 通道失效或未在播放时显示空闲态，不影响 Dock 其它功能。
+/// Touch Bar 音乐组件：
+/// - 保留彩虹光墙进度背景 + 封面 + 「歌名 · 歌手」跑马灯
+/// - 统一键帽主题边框与底色
+/// - 手势升级：短按播放/暂停、左滑下一首、右滑上一首、长按跳回播放器 App
+/// - 可选在右侧展示紧凑 ⏮ / ⏭ 切歌按钮
 final class NowPlayingWidget: NSObject, TouchBarWidget {
     private let store: NowPlayingStore
     private let itemID = NSTouchBarItem.Identifier("com.yanghuanrong.dockbar.widget.nowplaying")
@@ -11,8 +12,9 @@ final class NowPlayingWidget: NSObject, TouchBarWidget {
     private let viewport = FixedWidthTouchBarView()
     private let coverView = CoverView()
     private let titleLabel = MarqueeLabel()
-    private let tapCatcher = TapCatcher()
-    /// 光墙进度背景（A 方案）：进度经过时点亮光柱并驻留辉光
+    private let gestureCatcher = MusicGestureCatcher()
+    private let prevButton = MiniTrackButton(symbolName: "backward.fill")
+    private let nextButton = MiniTrackButton(symbolName: "forward.fill")
     private let lightWall = LightWallView()
     private var currentTrack: NowPlayingStore.Track?
 
@@ -25,9 +27,12 @@ final class NowPlayingWidget: NSObject, TouchBarWidget {
     private enum Metrics {
         static let barHeight: CGFloat = 30
         static let coverSize: CGFloat = 21
+        static let trackBtnWidth: CGFloat = 18
+        static let trackBtnHeight: CGFloat = 22
     }
 
     var id: NSTouchBarItem.Identifier { itemID }
+    var widgetKey: String { "nowplaying" }
     var isEnabled: Bool { Settings.showNowPlaying }
     var contentView: NSView? { viewport }
 
@@ -52,7 +57,6 @@ final class NowPlayingWidget: NSObject, TouchBarWidget {
     }
 
     func reload() {
-        // 开关切换时同步 stream 进程生命周期：关掉就停 perl，开着则保活
         if isEnabled {
             store.start()
         } else {
@@ -70,35 +74,37 @@ final class NowPlayingWidget: NSObject, TouchBarWidget {
         return touchBarItem
     }
 
-    // MARK: - 视图
-
-    private var widgetWidth: CGFloat { CGFloat(Settings.nowPlayingWidgetWidth) }
-
+    private var widgetWidth: CGFloat { CGFloat(Settings.effectiveWidgetWidth(for: widgetKey)) }
 
     // MARK: - 视图
 
     private func configureViews() {
-        // 键帽：深蓝黑底（光墙画布，同额度环的圆角 7 暗色系）
-        viewport.wantsLayer = true
-        viewport.layer?.cornerRadius = 7
-        viewport.layer?.backgroundColor = NSColor(hue: 0.57, saturation: 0.68, brightness: 0.13, alpha: 1).cgColor
+        Settings.touchBarTheme.applyKeycapStyle(to: viewport, isMusic: true)
 
         viewport.addSubview(lightWall)
 
         coverView.frame = NSRect(x: 5, y: (Metrics.barHeight - Metrics.coverSize) / 2, width: Metrics.coverSize, height: Metrics.coverSize)
         viewport.addSubview(coverView)
 
-        // ④ 单行布局：歌名 · 歌手 一行跑马灯，垂直居中；下方彩色粒子进度
         titleLabel.frame = NSRect(x: 31, y: 8, width: 60, height: 14)
         titleLabel.font = NSFont.systemFont(ofSize: 9.5, weight: .medium)
         titleLabel.textColor = .white
         viewport.addSubview(titleLabel)
 
-        // 整体点击切换播放；加在最后 = 最顶层，接管封面/文字区域的触摸
-        tapCatcher.onTap = { [weak self] in self?.togglePlayback() }
-        tapCatcher.frame = viewport.bounds
-        tapCatcher.autoresizingMask = [.width, .height]
-        viewport.addSubview(tapCatcher)
+        gestureCatcher.onTap = { [weak self] in self?.togglePlayback() }
+        gestureCatcher.onSwipeLeft = { [weak self] in self?.nextTrack() }
+        gestureCatcher.onSwipeRight = { [weak self] in self?.previousTrack() }
+        gestureCatcher.onLongPress = { [weak self] in self?.openPlayerApp() }
+        viewport.addSubview(gestureCatcher)
+
+        prevButton.onTap = { [weak self] in self?.previousTrack() }
+        nextButton.onTap = { [weak self] in self?.nextTrack() }
+        viewport.addSubview(prevButton)
+        viewport.addSubview(nextButton)
+
+        viewport.onLayout = { [weak self] in
+            self?.layoutSubviews()
+        }
 
         layoutSubviews()
     }
@@ -110,15 +116,33 @@ final class NowPlayingWidget: NSObject, TouchBarWidget {
         viewport.fixedHeight = height
         viewport.frame = NSRect(x: 0, y: 0, width: width, height: height)
         viewport.invalidateIntrinsicContentSize()
+        Settings.touchBarTheme.applyKeycapStyle(to: viewport, isMusic: true)
 
         let coverSize = Metrics.coverSize
-        coverView.frame = NSRect(x: 5, y: 4, width: coverSize, height: coverSize)
+        coverView.frame = NSRect(x: 5, y: 4.5, width: coverSize, height: coverSize)
+
+        let showButtons = Settings.nowPlayingShowTrackButtons && width >= 138
+        prevButton.isHidden = !showButtons
+        nextButton.isHidden = !showButtons
+
+        let rightInset: CGFloat
+        if showButtons {
+            let btnY = (height - Metrics.trackBtnHeight) / 2
+            nextButton.frame = NSRect(x: width - Metrics.trackBtnWidth - 4, y: btnY, width: Metrics.trackBtnWidth, height: Metrics.trackBtnHeight)
+            prevButton.frame = NSRect(x: nextButton.frame.minX - Metrics.trackBtnWidth - 2, y: btnY, width: Metrics.trackBtnWidth, height: Metrics.trackBtnHeight)
+            rightInset = width - prevButton.frame.minX + 4
+        } else {
+            rightInset = 6
+        }
 
         let textX = coverView.frame.maxX + 5
-        let textWidth = max(10, width - textX - 6)
-        // ④ 单行文字垂直居中；粒子进度线在其下方
+        let textWidth = max(10, width - textX - rightInset)
         titleLabel.frame = NSRect(x: textX, y: 8, width: textWidth, height: 14)
         lightWall.frame = NSRect(x: 0, y: 0, width: width, height: height)
+
+        // 手势层覆盖封面与歌名区，不遮挡右侧可选切歌按钮
+        let gestureWidth = showButtons ? max(40, prevButton.frame.minX - 2) : width
+        gestureCatcher.frame = NSRect(x: 0, y: 0, width: gestureWidth, height: height)
     }
 
     // MARK: - 数据更新
@@ -132,6 +156,7 @@ final class NowPlayingWidget: NSObject, TouchBarWidget {
         layoutSubviews()
         guard let track = currentTrack, !track.title.isEmpty else {
             titleLabel.text = "未在播放"
+            titleLabel.scrollPaused = true
             coverView.artwork = nil
             lightWall.apply(elapsed: 0, duration: 0, rate: 1, timestamp: nil, playing: false)
             setControlsEnabled(false)
@@ -151,19 +176,121 @@ final class NowPlayingWidget: NSObject, TouchBarWidget {
     }
 
     private func setControlsEnabled(_ enabled: Bool) {
-        tapCatcher.isEnabled = enabled
+        gestureCatcher.isEnabled = enabled
+        prevButton.isEnabled = enabled
+        nextButton.isEnabled = enabled
     }
 
     private func togglePlayback() {
+        NSHapticFeedbackManager.defaultPerformer.perform(.generic, performanceTime: .now)
         store.sendCommand(named: "TogglePlayPause")
+    }
+
+    private func nextTrack() {
+        NSHapticFeedbackManager.defaultPerformer.perform(.generic, performanceTime: .now)
+        store.sendCommand(named: "NextTrack")
+    }
+
+    private func previousTrack() {
+        NSHapticFeedbackManager.defaultPerformer.perform(.generic, performanceTime: .now)
+        store.sendCommand(named: "PreviousTrack")
+    }
+
+    private func openPlayerApp() {
+        NSHapticFeedbackManager.defaultPerformer.perform(.generic, performanceTime: .now)
+        store.openPlayerApp()
     }
 }
 
-    // MARK: - 封面
+// MARK: - 紧凑切歌按钮
+
+private final class MiniTrackButton: NSView {
+    var onTap: (() -> Void)?
+    var isEnabled = true {
+        didSet { needsDisplay = true }
+    }
+
+    private let symbolName: String
+    private var touchActive = false
+    private var isPressed = false {
+        didSet { needsDisplay = true }
+    }
+
+    init(symbolName: String) {
+        self.symbolName = symbolName
+        super.init(frame: .zero)
+        allowedTouchTypes = [.direct]
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        super.draw(dirtyRect)
+        if isPressed && isEnabled {
+            NSColor.white.withAlphaComponent(0.22).setFill()
+            NSBezierPath(roundedRect: bounds, xRadius: 4, yRadius: 4).fill()
+        }
+        let alpha: CGFloat = isEnabled ? 0.90 : 0.30
+        if let img = tintedSymbol(named: symbolName, pointSize: 9.5, color: NSColor.white.withAlphaComponent(alpha)) {
+            let sz = img.size
+            img.draw(
+                in: NSRect(
+                    x: (bounds.width - sz.width) / 2,
+                    y: (bounds.height - sz.height) / 2,
+                    width: sz.width,
+                    height: sz.height
+                ),
+                from: .zero,
+                operation: .sourceOver,
+                fraction: 1.0
+            )
+        }
+    }
+
+    override func touchesBegan(with event: NSEvent) {
+        guard isEnabled else { return }
+        touchActive = true
+        isPressed = true
+    }
+
+    override func touchesEnded(with event: NSEvent) {
+        defer {
+            touchActive = false
+            isPressed = false
+        }
+        guard isEnabled, touchActive else { return }
+        onTap?()
+    }
+
+    override func touchesCancelled(with event: NSEvent) {
+        touchActive = false
+        isPressed = false
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        guard isEnabled else { return }
+        touchActive = true
+        isPressed = true
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        defer {
+            touchActive = false
+            isPressed = false
+        }
+        guard isEnabled, touchActive else { return }
+        if bounds.contains(convert(event.locationInWindow, from: nil)) {
+            onTap?()
+        }
+    }
+}
+
+// MARK: - 封面
 
 /// 圆角封面缩略图；无封面时画音符符号。
 private final class CoverView: NSView {
-
     var artwork: NSImage? {
         didSet { needsDisplay = true }
     }
@@ -184,7 +311,6 @@ private final class CoverView: NSView {
     override func draw(_ dirtyRect: NSRect) {
         super.draw(dirtyRect)
         if let artwork {
-            // 等比缩进填满，避免封面被拉变形
             let ratio = artwork.size.width > 0 ? artwork.size.height / artwork.size.width : 1
             let fit = bounds.insetBy(dx: 0.5, dy: 0.5)
             var drawRect = fit
@@ -208,7 +334,6 @@ private final class CoverView: NSView {
             )
         }
     }
-
 }
 
 // MARK: - SF Symbol 染色工具
@@ -235,13 +360,13 @@ func tintedSymbol(named name: String, pointSize: CGFloat, color: NSColor) -> NSI
 /// 头部有一道亮束 + 顶端闪烁粒子。播放中缓慢呼吸，暂停时冻结变暗。
 private final class LightWallView: NSView {
     private struct Streak {
-        var x: CGFloat            // 0..1 相对宽度
-        var heightFrac: CGFloat   // 0.3...1.0 随机高度
-        var hue: CGFloat          // 青蓝系内偏移
+        var x: CGFloat
+        var heightFrac: CGFloat
+        var hue: CGFloat
         var brightness: CGFloat
-        var phase: CGFloat        // 呼吸相位
+        var phase: CGFloat
         var sparklePhase: CGFloat
-        var sparkleHeight: CGFloat // 闪烁粒子所在高度（相对）
+        var sparkleHeight: CGFloat
     }
 
     private var elapsed = 0.0
@@ -262,14 +387,13 @@ private final class LightWallView: NSView {
         self.timestamp = timestamp
         let playingChanged = playing != self.playing
         self.playing = playing
-        if playingChanged {
+        if playingChanged || (duration > 0 && timer == nil) {
             syncTimer()
         }
         needsDisplay = true
     }
 
     private func syncTimer() {
-        // 暂停时也保持运行：光墙冻结变暗，但星光继续闪烁
         let shouldRun = duration > 0 && window != nil
         if shouldRun, timer == nil {
             timer = Timer.scheduledTimer(withTimeInterval: 1.0 / 30, repeats: true) { [weak self] _ in
@@ -324,15 +448,13 @@ private final class LightWallView: NSView {
         let p = progress
         let dim = playing ? 1.0 : 0.5
 
-        // 已播放区域：点亮并驻留的光柱；越靠近进度头部越亮（指数渐变过渡）
         for streak in streaks {
             let dist = p - streak.x
             guard dist >= 0 else { continue }
-            let nearGlow = CGFloat(exp(-Double(dist) * 7.0))   // 头部 1 → 0.25 距离后衰减到近零
-            let justLit = min(max(dist / 0.015, 0), 1)          // 头部刚扫过时快速点亮
+            let nearGlow = CGFloat(exp(-Double(dist) * 7.0))
+            let justLit = min(max(dist / 0.015, 0), 1)
             let linger = 0.80 + 0.20 * sin(time * 0.9 + streak.phase)
             let baseAlpha = (0.18 + 0.55 * nearGlow) * (0.65 + 0.35 * justLit) * streak.brightness * linger * dim
-            // 颜色：位置彩虹（同当初粒子）+ 时间慢漂移 + 随机微差；靠近头部去饱和变白热
             var hue = streak.x + time * 0.02 + streak.hue * 0.12
             hue = hue.truncatingRemainder(dividingBy: 1)
             if hue < 0 { hue += 1 }
@@ -340,12 +462,10 @@ private final class LightWallView: NSView {
             let top = NSColor(hue: hue, saturation: sat, brightness: 1.0, alpha: min(baseAlpha, 0.95))
             let bottom = NSColor(hue: hue, saturation: min(sat + 0.05, 1), brightness: 0.8, alpha: baseAlpha * 0.08)
             let w = 1.1
-            // 靠近头部光柱略长，增强「涌向头部」的层次
             let h = bounds.height * streak.heightFrac * (0.80 + 0.20 * nearGlow)
             let rect = NSRect(x: streak.x * bounds.width - w / 2, y: 0, width: w, height: h)
             NSGradient(colors: [top, bottom])?.draw(in: rect, angle: -90)
 
-            // 顶端闪烁粒子（只有亮柱偶尔闪；暂停时继续闪，随 dim 变暗）
             if streak.brightness > 0.6 {
                 let twinkle = max(0, sin(time * 2.6 + streak.sparklePhase)) * 0.95 * justLit * dim
                 if twinkle > 0.1 {
@@ -361,14 +481,11 @@ private final class LightWallView: NSView {
             }
         }
 
-        // 头部：只有一层超柔微光晕 + 临近光柱顶端的星光，不再有独立亮柱
-        // 暂停时同样保留，略暗
         if duration > 0 {
             let x = CGFloat(p) * bounds.width
             var headHue = CGFloat(p) + time * 0.02
             headHue = headHue.truncatingRemainder(dividingBy: 1)
             if headHue < 0 { headHue += 1 }
-            // 高斯式层叠辉光：4 层由窄到宽逐层减淡，无硬边缘；颜色继承头部彩虹色相
             let bloomPeak: CGFloat = playing ? 1.0 : 0.6
             let layers: [(halfWidth: CGFloat, alpha: CGFloat)] = [
                 (1.5, 0.50), (3.5, 0.28), (7, 0.15), (12, 0.06)
@@ -382,7 +499,6 @@ private final class LightWallView: NSView {
                 ])?.draw(in: path, angle: -90)
             }
 
-            // 头部星光：临近光柱顶端的闪烁粒，与背景星光同语言
             for streak in streaks where abs(p - streak.x) < 0.045 {
                 let twinkle = max(0, sin(time * 2.2 + streak.sparklePhase))
                 guard twinkle > 0.15 else { continue }
@@ -400,12 +516,22 @@ private final class LightWallView: NSView {
     }
 }
 
-// MARK: - 整体点击捕获层
+// MARK: - 手势捕获层（短按播放/暂停 + 左/右滑切歌 + 长按跳回播放器）
 
-/// 盖满整个组件的透明层：触摸/鼠标抬起即触发播放切换。
-private final class TapCatcher: NSView {
+private final class MusicGestureCatcher: NSView {
     var onTap: (() -> Void)?
+    var onSwipeLeft: (() -> Void)?
+    var onSwipeRight: (() -> Void)?
+    var onLongPress: (() -> Void)?
     var isEnabled = true
+
+    private var startX: CGFloat = 0
+    private var lastX: CGFloat = 0
+    private var touchActive = false
+    private var longPressFired = false
+    private var holdTimer: Timer?
+    private let swipeThreshold: CGFloat = 22
+    private let holdDuration: TimeInterval = 0.45
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -416,37 +542,114 @@ private final class TapCatcher: NSView {
         fatalError("init(coder:) has not been implemented")
     }
 
+    override func touchesBegan(with event: NSEvent) {
+        guard let touch = event.touches(for: self).first else { return }
+        beginGesture(at: touch.location(in: self).x)
+    }
+
+    override func touchesMoved(with event: NSEvent) {
+        guard touchActive, let touch = event.touches(for: self).first else { return }
+        lastX = touch.location(in: self).x
+        if abs(lastX - startX) > 10 {
+            cancelHoldTimer()
+        }
+    }
+
     override func touchesEnded(with event: NSEvent) {
-        guard isEnabled else { return }
-        onTap?()
+        if let touch = event.touches(for: self).first {
+            lastX = touch.location(in: self).x
+        }
+        endGesture()
+    }
+
+    override func touchesCancelled(with event: NSEvent) {
+        cancelGesture()
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        beginGesture(at: convert(event.locationInWindow, from: nil).x)
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        guard touchActive else { return }
+        lastX = convert(event.locationInWindow, from: nil).x
+        if abs(lastX - startX) > 10 {
+            cancelHoldTimer()
+        }
     }
 
     override func mouseUp(with event: NSEvent) {
-        guard isEnabled else { return }
-        onTap?()
+        lastX = convert(event.locationInWindow, from: nil).x
+        endGesture()
+    }
+
+    private func beginGesture(at x: CGFloat) {
+        touchActive = true
+        longPressFired = false
+        startX = x
+        lastX = x
+        cancelHoldTimer()
+        let timer = Timer(timeInterval: holdDuration, repeats: false) { [weak self] _ in
+            guard let self, self.touchActive else { return }
+            self.longPressFired = true
+            self.onLongPress?()
+        }
+        holdTimer = timer
+        RunLoop.main.add(timer, forMode: .common)
+    }
+
+    private func endGesture() {
+        defer {
+            touchActive = false
+            cancelHoldTimer()
+        }
+        guard touchActive else { return }
+        if longPressFired {
+            longPressFired = false
+            return
+        }
+        let dx = lastX - startX
+        if isEnabled {
+            if dx <= -swipeThreshold {
+                onSwipeLeft?()
+                return
+            }
+            if dx >= swipeThreshold {
+                onSwipeRight?()
+                return
+            }
+            onTap?()
+        } else {
+            // 未播放时点击也直接打开播放器方便一键起播
+            onLongPress?()
+        }
+    }
+
+    private func cancelGesture() {
+        touchActive = false
+        longPressFired = false
+        cancelHoldTimer()
+    }
+
+    private func cancelHoldTimer() {
+        holdTimer?.invalidate()
+        holdTimer = nil
     }
 }
 
 // MARK: - 跑马灯文本
 
-/// 歌名跑马灯：文字超宽时匀速横向循环滚动；不超宽则静止居左。
 private final class MarqueeLabel: NSView {
     var text: String = "" {
-        didSet {
-            reset()
-        }
+        didSet { reset() }
     }
 
     var font: NSFont = .systemFont(ofSize: 9.5, weight: .medium)
     var textColor: NSColor = .white
-    /// true = 暂停滚动（歌曲暂停时），位置冻结，恢复播放后继续
     var scrollPaused = false {
-        didSet {
-            syncTimer()
-        }
+        didSet { syncTimer() }
     }
 
-    /// 两轮滚动之间的空隙
     private var gap: CGFloat = 28
     private var offset: CGFloat = 0
     private var timer: Timer?
