@@ -55,6 +55,7 @@ SIGN_IDENTITY="${SIGN_IDENTITY:--}"
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 
+HOST_ARCH="$(uname -m)"
 if [[ "$TARGET_ARCH" == "universal" ]]; then
     echo "Building $APP_NAME (Universal: arm64 + x86_64)..."
     swift build -c release --arch arm64
@@ -62,6 +63,11 @@ if [[ "$TARGET_ARCH" == "universal" ]]; then
     ARM_BIN="$(swift build -c release --arch arm64 --show-bin-path)/$APP_NAME"
     X86_BIN="$(swift build -c release --arch x86_64 --show-bin-path)/$APP_NAME"
     lipo -create "$ARM_BIN" "$X86_BIN" -output "$APP/Contents/MacOS/$APP_NAME"
+elif [[ "$TARGET_ARCH" == "$HOST_ARCH" ]]; then
+    echo "Building $APP_NAME (native: $HOST_ARCH)..."
+    swift build -c release
+    BIN_DIR="$(swift build -c release --show-bin-path)"
+    cp "$BIN_DIR/$APP_NAME" "$APP/Contents/MacOS/$APP_NAME"
 else
     echo "Building $APP_NAME ($TARGET_ARCH)..."
     swift build -c release --arch "$TARGET_ARCH"
